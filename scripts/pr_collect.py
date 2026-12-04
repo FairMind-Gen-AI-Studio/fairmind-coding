@@ -21,7 +21,31 @@ is sent to the platform from here.
 `remote` prints `{"repository", "git_remote"}`: the origin remote as the
 import door may receive it, with any `user:token@` in front of the host
 removed. `list` prints a JSON array, newest first. Without `--repo` the
-repository is read from the `origin` remote, which must be on github.com.
+repository is read from the `origin` remote, which must be on github.com or on
+Azure DevOps.
+
+Azure DevOps. An origin on `dev.azure.com`, on the older
+`<organization>.visualstudio.com`, or its ssh form names the repository
+`ORGANIZATION/PROJECT/REPOSITORY` (also accepted as `--repo`), and every read
+goes through the person's own `az` with the `azure-devops` extension, as
+read-only `az devops invoke` calls (REST 7.1). That is a requirement: without
+`az` or the extension the collector exits 127 naming
+`az extension add --name azure-devops` and `az login`; a login that is gone
+exits 3. The card is the same shape with `source` `azure_devops`, `id`
+`<repository GUID>/<number>` (a rename keeps it), the web page as `url`, and:
+a completed pull request is `merged` (its `lastMergeCommit` is the merge
+commit), an abandoned one `closed`, an active one `open`; a login is the
+identity's own opaque `id` (a GUID), never its `uniqueName` (normally the
+person's work e-mail address, which never leaves this machine), and a service
+identity (the build service, the collection's system account) is spelled
+`<id>[bot]`; an identity with no `id` is `ghost`;
+a thread on a file is a review thread (its path and right-hand line), any
+other thread is conversation; a system line (a vote, a push, a status change)
+and a deleted comment or thread are neither read nor counted in the version;
+a reviewer who voted is a participant; the files are the last iteration's
+changes; the visibility is the project's. The reading file names its source on
+a `Tracker: azure_devops pull request` line, so `redact` keys its logins under
+`azure_devops`.
 
 Cards. `collect` writes two files per pull request under `DIR/<number>/`:
 
@@ -120,10 +144,11 @@ opened count only when no person's is left. Ties go to the path in string order.
 files and calls nothing.
 
 Exit codes: 0 ok; 2 usage, unsupported remote, an open pull request without
-`--allow-open`, or a pull request that does not exist; 3 `gh` failed (its
-message is relayed); 4 the pull request cannot become a card (an identifier
-over the door's cap, more than 100 participants); 5 the files cannot be written
-(the one-line message names the path); 127 `gh` not on PATH.
+`--allow-open`, or a pull request that does not exist; 3 `gh` (or `az`) failed
+(its message is relayed); 4 the pull request cannot become a card (an
+identifier over the door's cap, more than 100 participants); 5 the files cannot
+be written (the one-line message names the path); 127 `gh` not on PATH (or, on
+Azure DevOps, `az` or its `azure-devops` extension missing).
 
 stdout carries only the JSON document; diagnostics go to stderr. stdlib only.
 """
@@ -445,13 +470,13 @@ def visibility_of(word):
             "INTERNAL": "restricted"}.get(str(word or "").upper())
 
 
-def participants_of(author, comments):
+def participants_of(author, comments, source="github"):
     """The people (and bots) who took part, once each, in login order. A
     deleted account is nobody to erase and is not listed."""
     found = {}
     for who in [author] + [c["author"] for c in comments]:
         if who["login"] != GHOST_LOGIN:
-            found.setdefault(match_key("github", who["login"]), who)
+            found.setdefault(match_key(source, who["login"]), who)
     people = [found[key] for key in sorted(found)]
     if len(people) > MAX_PARTICIPANTS:
         raise TooLarge("the pull request has %d participants, over the door's "
@@ -603,12 +628,16 @@ def redact_reading(text, erased):
     return "\n".join(out), removed, dropped
 
 
-def read_file(card, pr, conversation, threads):
-    """What the agent reads to write its summary. Local only, never sent."""
+def read_file(card, pr, conversation, threads, tracker=None):
+    """What the agent reads to write its summary. Local only, never sent.
+    `tracker` names a source other than GitHub on its own line, which is how
+    `reading_source` tells whose logins the file holds."""
     lines = ["# %s#%d: %s" % (card["repository"], card["number"],
                                 " ".join(str(card["title"]).split())),
-             "",
-             "State: %s, author %s, opened %s" % (
+             ""]
+    if tracker:
+        lines.append("Tracker: %s pull request" % tracker)
+    lines += ["State: %s, author %s, opened %s" % (
                  pr.get("state"), token(card["author"]["login"]),
                  card["created_at"]),
              "Branch: %s -> %s" % (card["head_ref"], card["base_ref"]),
@@ -642,6 +671,8 @@ def read_file(card, pr, conversation, threads):
 
 def build_card(repo, number, allow_open, agent_accounts=()):
     """Return (skeleton, reading text, report) for one pull request."""
+    if is_azure(repo):
+        return azure_build_card(repo, number, allow_open, agent_accounts)
     owner, name = repo.split("/", 1)
     data = graphql(PR_QUERY, {"owner": owner, "name": name, "number": number})
     repository = data.get("repository") or {}
@@ -733,6 +764,423 @@ def build_card(repo, number, allow_open, agent_accounts=()):
     return skeleton, read_file(card, pr, conversation, thread_list), report
 
 
+# --------------------------------------------------------------------------- #
+# Azure DevOps. The same card and reading file, read through the person's own
+# `az` with the `azure-devops` extension (`az devops invoke`, REST 7.1). The
+# repository is ORGANIZATION/PROJECT/REPOSITORY.
+# --------------------------------------------------------------------------- #
+
+AZURE_SOURCE = "azure_devops"
+AZURE_API_VERSION = "7.1"
+AZURE_PAGE = 100
+AZURE_CHANGES_PAGE = 2000
+# A sane upper bound on paging through one state's pull requests without a
+# window: 500 pages of 100 is 50,000, well past any real backlog. Hitting it
+# is reported, never a silent cap.
+AZURE_LIST_MAX_PAGES = 500
+AZURE_SETUP = ("install the Azure CLI (https://aka.ms/installazurecli), add "
+               "its extension with `az extension add --name azure-devops`, "
+               "then sign in with `az login`")
+# The list's states, as Azure DevOps words them.
+AZURE_STATUS = {"MERGED": "completed", "CLOSED": "abandoned", "OPEN": "active"}
+# A thread a reviewer settled. `active` and `pending` are still open.
+AZURE_RESOLVED = frozenset(("fixed", "closed", "wontfix", "bydesign"))
+
+_AZURE_REMOTE = (
+    re.compile(r"^https?://(?:[^@/\s]+@)?dev\.azure\.com/([^/\s]+)/([^/]+)"
+               r"/_git/([^/]+?)/?$", re.I),
+    re.compile(r"^https?://(?:[^@/\s]+@)?([^./@\s]+)\.visualstudio\.com"
+               r"(?:/DefaultCollection)?/([^/]+)/_git/([^/]+?)/?$", re.I),
+)
+# scp syntax, never a `scheme://`: a mandatory user, no port (ssh gives a
+# port no other way than the `ssh://` URI below).
+_AZURE_SCP = re.compile(
+    r"^[^@/\s]+@(?:ssh\.dev\.azure\.com|vs-ssh\.visualstudio\.com):"
+    r"v3/([^/\s]+)/([^/]+)/([^/]+?)/?$", re.I)
+_AZURE_SSH_HOSTS = ("ssh.dev.azure.com", "vs-ssh.visualstudio.com")
+_AZURE_SSH_PATH = re.compile(r"^/v3/([^/\s]+)/([^/]+)/([^/]+?)/?$", re.I)
+# An identity that is a service, not a person: the build service, the
+# collection's own system account, a GitHub-style app.
+_AZURE_SERVICE = re.compile(
+    r"build service|project collection|microsoft\.visualstudio\.services"
+    r"|^build\\|\\build\\|^[0-9a-f-]{36}$|\[bot\]$", re.I)
+_AZURE_FATAL = re.compile(
+    r"az login|az devops login|TF400813|HTTP 401|unauthorized|not authorized"
+    r"|token.*expired|AADSTS|TF400733|rate limit", re.I)
+_AZURE_NO_EXTENSION = re.compile(
+    r"'devops' is misspelled|not in the 'az' command group"
+    r"|az extension add --name azure-devops", re.I)
+
+
+class AzMissing(GhMissing):
+    tool = "az"
+
+
+class AzError(GhError):
+    tool = "az"
+
+
+class AzFatal(GhFatal, AzError):
+    pass
+
+
+def _azure_ssh_uri_groups(url):
+    """(organization, project, repository) from a true `ssh://` URI, with or
+    without an explicit port, or None. `public_remote` leaves scp syntax
+    alone but strips a `ssh://` URI's user (it is credential-shaped there),
+    so this never requires one; the port, when present, is read by
+    `urlsplit` and never treated as part of the path."""
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return None
+    if parts.scheme.lower() != "ssh" or host not in _AZURE_SSH_HOSTS:
+        return None
+    found = _AZURE_SSH_PATH.match(parts.path or "")
+    return found.groups() if found else None
+
+
+def parse_azure_remote(url):
+    """ORGANIZATION/PROJECT/REPOSITORY from an Azure DevOps remote (https,
+    the old `*.visualstudio.com` host, scp syntax, or a `ssh://` URI, with or
+    without an explicit port), or None."""
+    from urllib.parse import unquote
+    url = (url or "").strip()
+    if url.endswith(".git") and "/_git/" not in url:
+        url = url[:-4]
+    groups = None
+    for pattern in _AZURE_REMOTE:
+        found = pattern.match(url)
+        if found:
+            groups = found.groups()
+            break
+    if groups is None:
+        found = _AZURE_SCP.match(url)
+        groups = found.groups() if found else None
+    if groups is None:
+        groups = _azure_ssh_uri_groups(url)
+    if groups is None:
+        return None
+    org, project, name = (unquote(part) for part in groups)
+    if any("/" in part or not part.strip() for part in (org, project, name)):
+        return None
+    return "%s/%s/%s" % (org, project, name)
+
+
+def is_azure(repo):
+    return repo.count("/") == 2
+
+
+def _azure_parts(repo):
+    org, project, name = repo.split("/")
+    return "https://dev.azure.com/%s" % org, org, project, name
+
+
+def run_az(args):
+    """The Azure seam: run `az` with `args`, return its stdout."""
+    az = shutil.which("az")
+    if az is None:
+        raise AzMissing("the Azure CLI (az) is not on PATH: " + AZURE_SETUP)
+    try:
+        done = subprocess.run(
+            [az] + list(args) + ["--output", "json", "--only-show-errors"],
+            capture_output=True, text=True, encoding="utf-8", timeout=180)
+    except subprocess.TimeoutExpired:
+        raise AzError("az timed out")
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout or "").strip()
+        if _AZURE_NO_EXTENSION.search(detail):
+            raise AzMissing("the azure-devops extension of az is missing: "
+                            + AZURE_SETUP)
+        failure = AzFatal if _AZURE_FATAL.search(detail) else AzError
+        raise failure(detail + " (check `az account show`, then `az login`)")
+    return done.stdout
+
+
+def az_invoke(org_url, area, resource, route, query=None):
+    """One read-only REST call through `az devops invoke`; return its JSON."""
+    argv = ["devops", "invoke", "--org", org_url, "--area", area,
+            "--resource", resource, "--http-method", "GET",
+            "--api-version", AZURE_API_VERSION, "--route-parameters"]
+    argv += ["%s=%s" % pair for pair in sorted(route.items())]
+    if query:
+        argv.append("--query-parameters")
+        argv += ["%s=%s" % pair for pair in sorted(query.items())]
+    try:
+        answer = json.loads(run_az(argv) or "null")
+    except ValueError:
+        raise AzError("az did not return JSON")
+    if not isinstance(answer, dict):
+        raise AzError("az returned no object")
+    return answer
+
+
+def azure_author(identity):
+    """An Azure DevOps identity as a participant: the identity's own opaque
+    `id` (a GUID) as the login, so no e-mail address (the `uniqueName` is
+    normally the person's work address) ever leaves this machine, and a
+    service account spelled `[bot]`. `uniqueName` and `displayName` are read
+    only to tell a service identity from a person, never sent or kept. An
+    identity with no `id` is `ghost`, the same as a deleted GitHub account;
+    there is no fallback to `uniqueName`."""
+    identity = identity or {}
+    unique = sanitize(identity.get("uniqueName")).strip()
+    display = sanitize(identity.get("displayName")).strip()
+    login = sanitize(identity.get("id")).strip().lower()
+    if not login:
+        return {"login": GHOST_LOGIN, "is_bot": False}
+    if _AZURE_SERVICE.search(unique) or _AZURE_SERVICE.search(display) \
+            or ("@" not in unique and identity.get("isContainer")):
+        if not login.endswith("[bot]"):
+            login += "[bot]"
+        return {"login": login, "is_bot": True}
+    return {"login": login, "is_bot": False}
+
+
+def azure_state(status):
+    return {"completed": "merged", "abandoned": "closed"}.get(
+        str(status or "").lower(), "open")
+
+
+def _azure_web_url(repo, number):
+    from urllib.parse import quote
+    _, org, project, name = _azure_parts(repo)
+    return "https://dev.azure.com/%s/%s/_git/%s/pullrequest/%d" % (
+        quote(org, safe=""), quote(project, safe=""), quote(name, safe=""),
+        number)
+
+
+def _branch(ref):
+    ref = ref or None
+    return ref[len("refs/heads/"):] if ref and ref.startswith("refs/heads/") \
+        else ref
+
+
+def azure_list_pull_requests(repo, states, since, limit):
+    """Newest first by the merge or close time (the creation time for an open
+    one). A window asks the server for pull requests closed (or, when open,
+    created) since its first day, and checks every date again here.
+
+    Without a window, `limit` never stops a state's paging early: Azure's
+    pages are not ordered by closure time, so a pull request closed most
+    recently on a later page would otherwise be lost. Every page is read,
+    the rows are sorted, then cut to `limit`. Paging still stops at
+    `AZURE_LIST_MAX_PAGES`, a bound sane for any real backlog; hitting it is
+    reported on stderr, never a silent cap."""
+    org_url, _, project, name = _azure_parts(repo)
+    rows = []
+    for state in states:
+        status = AZURE_STATUS[state]
+        skip = 0
+        for page_number in range(1, AZURE_LIST_MAX_PAGES + 1):
+            query = {"searchCriteria.status": status, "$top": AZURE_PAGE,
+                     "$skip": skip}
+            if since:
+                query["searchCriteria.minTime"] = since + "T00:00:00Z"
+                query["searchCriteria.queryTimeRangeType"] = (
+                    "created" if status == "active" else "closed")
+            page = az_invoke(org_url, "git", "pullRequests",
+                             {"project": project, "repositoryId": name},
+                             query).get("value") or []
+            for node in page:
+                if not node or node.get("pullRequestId") is None:
+                    continue
+                created = node.get("creationDate")
+                closed = node.get("closedDate") if status != "active" else None
+                when = closed or created or ""
+                if since and when < since:
+                    continue
+                number = int(node["pullRequestId"])
+                rows.append({
+                    "number": number,
+                    "id": "%s/%d" % ((node.get("repository") or {}).get("id")
+                                     or repo, number),
+                    "title": node.get("title") or "",
+                    "state": azure_state(node.get("status")),
+                    "url": _azure_web_url(repo, number),
+                    "created_at": created,
+                    "merged_at": closed if status == "completed" else None,
+                    "closed_at": closed,
+                })
+            if len(page) < AZURE_PAGE:
+                break
+            skip += AZURE_PAGE
+        else:
+            print("pr_collect: %s has more than %d %s pull requests; "
+                 "stopped after %d pages, the list may be incomplete"
+                 % (repo, AZURE_LIST_MAX_PAGES * AZURE_PAGE, state.lower(),
+                    AZURE_LIST_MAX_PAGES), file=sys.stderr)
+    rows.sort(key=lambda r: (r["closed_at"] or r["created_at"] or "",
+                             r["number"]), reverse=True)
+    return rows if limit is None else rows[:limit]
+
+
+def _azure_comment(thread_id, node):
+    return {"id": "%s.%s" % (thread_id, node.get("id")),
+            "author": azure_author(node.get("author")),
+            "body": node.get("content") or "",
+            "created_at": node.get("publishedDate")}
+
+
+def _azure_said(node):
+    """A comment a person or a service wrote: a system line (a vote, a push,
+    a status change) and a deleted comment are not."""
+    return (node and not node.get("isDeleted")
+            and str(node.get("commentType") or "text").lower() != "system")
+
+
+def azure_threads(threads):
+    """Split the pull request's threads: the ones on a file become review
+    threads, the others the conversation. A thread with nothing said is
+    dropped."""
+    conversation, review = [], []
+    for thread in threads:
+        if not thread or thread.get("isDeleted"):
+            continue
+        said = [_azure_comment(thread.get("id"), c)
+                for c in (thread.get("comments") or []) if _azure_said(c)]
+        if not said:
+            continue
+        said.sort(key=lambda c: (c["created_at"] or "", c["id"]))
+        context = thread.get("threadContext") or {}
+        path = (context.get("filePath") or "").lstrip("/") or None
+        if path is None:
+            conversation.extend(said)
+            continue
+        start = context.get("rightFileStart") or context.get("leftFileStart") \
+            or {}
+        review.append({
+            "id": str(thread.get("id")),
+            "resolved": str(thread.get("status") or "").lower()
+            in AZURE_RESOLVED,
+            "outdated": False,
+            "file_path": path,
+            "line": start.get("line") if isinstance(start.get("line"), int)
+            else None,
+            "comments": said,
+        })
+    conversation.sort(key=lambda c: (c["created_at"] or "", c["id"]))
+    review.sort(key=lambda t: (t["comments"][0]["created_at"] or "", t["id"]))
+    return conversation, review
+
+
+def azure_changed_paths(org_url, project, name, number):
+    """The paths of the last iteration's changes against the target branch."""
+    route = {"project": project, "repositoryId": name,
+             "pullRequestId": number}
+    iterations = az_invoke(org_url, "git", "pullRequestIterations",
+                           route).get("value") or []
+    ids = [i.get("id") for i in iterations if isinstance(i.get("id"), int)]
+    if not ids:
+        return []
+    paths, skip = [], 0
+    while True:
+        page = az_invoke(
+            org_url, "git", "pullRequestIterationChanges",
+            dict(route, iterationId=max(ids)),
+            {"$top": AZURE_CHANGES_PAGE, "$skip": skip, "$compareTo": 0})
+        for entry in page.get("changeEntries") or []:
+            item = (entry or {}).get("item") or {}
+            if item.get("isFolder") or not isinstance(item.get("path"), str):
+                continue
+            paths.append({"path": item["path"].lstrip("/")})
+        if not page.get("nextSkip"):
+            return paths
+        skip = page["nextSkip"]
+
+
+def azure_build_card(repo, number, allow_open, agent_accounts=()):
+    """`build_card` for an Azure DevOps repository."""
+    org_url, _, project, name = _azure_parts(repo)
+    route = {"project": project, "repositoryId": name,
+             "pullRequestId": number}
+    try:
+        pr = az_invoke(org_url, "git", "pullRequests", route)
+    except AzFatal:
+        raise
+    except AzError as err:
+        if re.search(r"TF401180|does not exist|not found|404", str(err), re.I):
+            raise UsageError("pull request %s#%d not found" % (repo, number))
+        raise
+    if pr.get("pullRequestId") is None:
+        raise UsageError("pull request %s#%d not found" % (repo, number))
+    state = azure_state(pr.get("status"))
+    if state == "open" and not allow_open:
+        raise UsageError("open pull request: pass --allow-open only when the "
+                         "person asked for open ones")
+    threads = az_invoke(org_url, "git", "pullRequestThreads",
+                        route).get("value") or []
+    conversation, thread_list = azure_threads(threads)
+    thread_comments = [c for t in thread_list for c in t["comments"]]
+    # A reviewer who voted took part, even without a word.
+    voters = [{"id": "vote", "author": azure_author(r), "body": "",
+               "created_at": None}
+              for r in pr.get("reviewers") or [] if r and r.get("vote")]
+    author = azure_author(pr.get("createdBy"))
+    participants = participants_of(
+        author, conversation + thread_comments + voters, AZURE_SOURCE)
+    paths, file_count = changed_files(
+        azure_changed_paths(org_url, project, name, number), ())
+    project_info = az_invoke(org_url, "core", "projects",
+                             {"projectId": project})
+    status = pr.get("status")
+    said = _attributed(conversation + thread_comments)
+    version = compute_source_version(
+        pr.get("title"), pr.get("description"), status, said, agent_accounts,
+        AZURE_SOURCE)
+    repository_id = (pr.get("repository") or {}).get("id") or repo
+    card = {
+        "source": AZURE_SOURCE,
+        "id": "%s/%d" % (repository_id, number),
+        "number": number,
+        "repository": repo,
+        "url": _cap(_azure_web_url(repo, number), MAX_URL_CHARS),
+        "title": _cap(pr.get("title") or "", MAX_TITLE_CHARS),
+        "state": state,
+        "author": author,
+        "created_at": pr.get("creationDate"),
+        "head_ref": _branch(pr.get("sourceRefName")),
+        "base_ref": _branch(pr.get("targetRefName")),
+        "files": paths,
+        "file_count": file_count,
+        "participants": participants,
+        "source_version": version,
+        "source_visibility": {"public": "public", "private": "private"}.get(
+            str(project_info.get("visibility") or "").lower()),
+    }
+    if state != "open":
+        card["closed_at"] = pr.get("closedDate")
+    head = (pr.get("lastMergeSourceCommit") or {}).get("commitId")
+    if head:
+        card["head_sha"] = head
+    merge_sha = (pr.get("lastMergeCommit") or {}).get("commitId")
+    if state == "merged" and merge_sha:
+        card["merge_commit_sha"] = merge_sha
+    _refuse_over_cap(card)
+    skeleton = {"repository": repo, "agent_accounts": sorted(agent_accounts),
+                "pull_request": card}
+    report = {
+        "number": number,
+        "id": card["id"],
+        "repository": repo,
+        "url": card["url"],
+        "branch": card["head_ref"],
+        "title": pr.get("title") or "",
+        "state": state,
+        "source_version": version,
+        "source_visibility": card["source_visibility"],
+        "changed_files": file_count,
+        "changed_files_sent": len(paths),
+        "human_texts": len(compute_texts(said, agent_accounts, AZURE_SOURCE)),
+        "logins": [p["login"] for p in participants],
+    }
+    reading_pr = {"state": status, "body": pr.get("description")}
+    return skeleton, read_file(card, reading_pr, conversation, thread_list,
+                               AZURE_SOURCE), report
+
+
 def _today():
     return datetime.datetime.now(datetime.timezone.utc).date()
 
@@ -743,6 +1191,8 @@ def _clock():
 
 def list_pull_requests(repo, states, since, limit):
     """`limit` None lists everything the window holds."""
+    if is_azure(repo):
+        return azure_list_pull_requests(repo, states, since, limit)
     owner, name = repo.split("/", 1)
     query = LIST_QUERY_TEMPLATE.replace("%STATES%", ", ".join(states))
     found, after = [], None
@@ -798,16 +1248,21 @@ def _origin_url():
 
 def _repo_of(args):
     if args.repo:
+        if re.match(r"^[^/\s]+/[^/]+/[^/]+$", args.repo) \
+                and args.repo == args.repo.strip():
+            return args.repo
         if not re.match(r"^[^/\s]+/[^/\s]+$", args.repo):
-            raise UsageError("--repo must look like OWNER/NAME")
+            raise UsageError("--repo must look like OWNER/NAME, or "
+                             "ORGANIZATION/PROJECT/REPOSITORY on Azure DevOps")
         return args.repo
     url = _origin_url()
     if not url:
         raise UsageError("cannot read the origin remote; pass --repo")
-    repo = parse_github_remote(url) if url else None
+    repo = parse_github_remote(url) or parse_azure_remote(url)
     if repo is None:
         host = re.search(r"(?:@|//)([^/:@\s]+)", url)
-        raise UsageError("the origin remote is not on github.com (host: %s)"
+        raise UsageError("the origin remote is not on github.com or Azure "
+                         "DevOps (host: %s)"
                          % (host.group(1) if host else "unknown"))
     return repo
 
@@ -1252,7 +1707,8 @@ def main(argv=None):
         print("pr_collect: %s" % err, file=sys.stderr)
         return EXIT_NO_GH
     except GhError as err:
-        print("pr_collect: gh failed: %s" % err, file=sys.stderr)
+        print("pr_collect: %s failed: %s" % (getattr(err, "tool", "gh"), err),
+              file=sys.stderr)
         return EXIT_GH
     except TooLarge as err:
         print("pr_collect: %s" % err, file=sys.stderr)

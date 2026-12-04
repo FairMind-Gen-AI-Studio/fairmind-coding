@@ -1,6 +1,6 @@
 ---
 description: Implement a Fairmind user story or task with the full team - the Technical Lead pulls the work and the roadmap, you confirm the order, then engineer/QA/review run task by task under your control
-allowed-tools: Task, Bash(python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/loop_open.py:*), Bash(python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/brain_answer_hook.py:*), Read, Edit(.fairmind/**), Grep, Glob, TodoWrite, mcp__Fairmind__Studio_bulk_update_status, mcp__Fairmind__Studio_process_journal, mcp__Fairmind__Insights_record_agent_decisions, mcp__Fairmind__Brain_answer, mcp__Fairmind__General_list_projects, mcp__Fairmind__General_list_work_sessions, mcp__Fairmind__General_rag_retrieve_documents, mcp__Fairmind__General_rag_retrieve_documents_for_session, mcp__Fairmind__General_get_document_content, mcp__Fairmind__General_list_user_attachments_by_project, mcp__Fairmind__Studio_get_task, mcp__Fairmind__Studio_get_user_story, mcp__Fairmind__Studio_get_related_user_stories, mcp__Fairmind__Studio_list_tasks_by_session, mcp__Fairmind__Studio_list_tasks_by_project, mcp__Fairmind__Studio_list_needs_by_session, mcp__Fairmind__Studio_get_need, mcp__Fairmind__Studio_list_user_stories_by_session, mcp__Fairmind__Studio_list_functional_requirements_by_session, mcp__Fairmind__Studio_list_technical_requirements_by_session, mcp__Fairmind__Studio_list_tests_by_userstory, mcp__Fairmind__Studio_list_tests_by_project
+allowed-tools: Task, Bash(python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/loop_open.py:*), Bash(python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/brain_answer_hook.py:*), Read, Edit(.fairmind/**), Grep, Glob, TodoWrite, mcp__Fairmind__Studio_bulk_update_status, mcp__Fairmind__Studio_process_journal, mcp__Fairmind__Insights_record_agent_decisions, mcp__Fairmind__Brain_answer, mcp__Fairmind__General_list_projects, mcp__Fairmind__General_list_work_sessions, mcp__Fairmind__General_rag_retrieve_documents, mcp__Fairmind__General_rag_retrieve_documents_for_session, mcp__Fairmind__General_get_document_content, mcp__Fairmind__General_list_user_attachments_by_project, mcp__Fairmind__General_list_input_sources_by_session, mcp__Fairmind__General_get_input_source_image_content, mcp__Fairmind__Studio_get_task, mcp__Fairmind__Studio_get_user_story, mcp__Fairmind__Studio_get_related_user_stories, mcp__Fairmind__Studio_list_tasks_by_session, mcp__Fairmind__Studio_list_tasks_by_project, mcp__Fairmind__Studio_list_needs_by_session, mcp__Fairmind__Studio_get_need, mcp__Fairmind__Studio_list_user_stories_by_session, mcp__Fairmind__Studio_list_functional_requirements_by_session, mcp__Fairmind__Studio_list_technical_requirements_by_session, mcp__Fairmind__Studio_list_tests_by_userstory, mcp__Fairmind__Studio_list_tests_by_project
 ---
 
 # fairmind-develop
@@ -80,14 +80,44 @@ not, and since 2026-09-12 holds no Fairmind tool at all.
    | `requirements.json` | `Studio_list_functional_requirements_by_session` + `..._technical_...` |
    | `tests.json` | `Studio_list_tests_by_userstory`, falling back to `..._by_project` |
    | `documents/` | `General_rag_retrieve_documents_for_session`, then `General_rag_retrieve_documents`, then the story's attachments |
+   | `input-sources/` | `General_list_input_sources_by_session` — the session's input sources, **images included**; list every one by name even when you cannot read it. For an image one, fetch it with `General_get_input_source_image_content` (`document_id` only) when that tool is on your mount, then **look at it and write what you see** to `input-sources/<image name>.md` (below). Its failure strings (not an image, not found, over 4MB) and the tool's absence are both staged the same way as "not read" |
+
+   **An image reaches the team as a description you write, not as a file.** The tool hands
+   you the picture; no client gives you its bytes to save, and the team cannot call the tool.
+   `input-sources/<image name>.md` holds, from the image alone: its `document_id`; every
+   visible text word for word; every control with its state; and **where each element sits
+   relative to its neighbours** (above, below, left, right, inside which group), top to
+   bottom. Write "not legible" where you cannot tell, never a guess. Do not shorten it: what
+   you leave out, the engineer cannot build. If you were given no picture (your client
+   showed only text), that is "not read".
 
    Resolving a **user story** means the story *and every task under it*: there is no
    "tasks by user story" door, so filter `Studio_list_tasks_by_session` (or `..._by_project`)
    by `userStoryId` and **page until `hasMore` is false** — the page size is 20 and an unpaged
    call silently drops the rest of a large story.
+
+   **A task listing that comes back empty at the project level is not proof the work
+   doesn't exist.** `Studio_list_tasks_by_project` (and `..._by_session` filtered to zero)
+   only surfaces tasks saved to the project context; a task created inside a Studio work
+   session and never saved there stays invisible to that listing by design. Before staging
+   a ref as "no tasks found":
+   - You already have the session list from step 1 above — for the user's own sessions and
+     any public one, also call `Studio_list_tasks_by_session` directly (not filtered by
+     `userStoryId`), **paging each until `hasMore` is false**, and check whether it surfaces
+     tasks the project-level listing missed. Page the session list the same way.
+   - Stage any you find under `${FAIRMIND_BASE}/inbox/sessions.md`, naming the session each
+     lives in and that it is **not saved to the project context** (`savedToContext: false`).
+     The Technical Lead reads this and asks the user whether to use them — it does not fold
+     them silently into the ordered task list.
+   - Read a task's effective status as `implementation.state`, falling back to `status`,
+     falling back to `ready` when neither field is present — that is what Studio itself
+     shows, and the raw `status` field alone can be stale. Prefer an `effectiveStatus` field
+     when the task payload carries one.
 3. Write `${FAIRMIND_BASE}/inbox/inbox.md`: what you fetched, **what came back empty, and
    what failed**. Those last two are different facts and lead to opposite actions — an empty
-   set is something to proceed on, a failed call is not. Say which listings you paged.
+   set is something to proceed on, a failed call is not. Say which listings you paged, and
+   whether the session-scoped fallback above found anything the project-level listing did
+   not.
 
 ### Step 1b — dispatch the planner
 
@@ -96,11 +126,11 @@ Dispatch **one** `Technical Lead / Architect` sub-agent. It bootstraps the works
 > This is an **interactive develop** run — never enter loop mode, never set `mode: "loop"`, and skip the loop contract/budget phase. Resolve `<ref>` and prepare the work, then STOP and report — do not engage any other agent (you have no `Task` tool; the orchestrator dispatches the team).
 > 0. Your context is already on disk: read `${FAIRMIND_BASE}/inbox/`, starting with `inbox.md`. You hold no Fairmind tool and must not look for one; an input that is neither in the inbox nor in your brief is a gap to report, never one to fetch.
 > 1. Phase 0 bootstrap: the project and session slugs are in your brief and in `inbox.md` — build the `.fairmind/<project>/<session>/` tree and `context.json` from them. **Merge** `.fairmind/active-context.json` — set `base_path` and the identity fields, and set `fairmind: "configured"` (you reached the platform), but keep the `mode: "interactive"` the command already wrote; do not overwrite it.
-> 2. Resolve the ref against the inbox. A **task** → that task's `task.json`. A **user story** → the story and *every* task staged under it; if `inbox.md` does not say the listing was paged to exhaustion, say so rather than assuming the set is complete.
+> 2. Resolve the ref against the inbox. A **task** → that task's `task.json`. A **user story** → the story and *every* task staged under it; if `inbox.md` does not say the listing was paged to exhaustion, say so rather than assuming the set is complete. If `inbox/sessions.md` exists, it lists tasks found in a work session but not saved to the project context — report those by name and session, and ask the user whether to use them before including them in the order; a task that file records as confirmed by the user is an ordinary task: plan it.
 > 3. Find the implementation roadmap in `inbox/documents/` and persist it under `execution_plans/`. Derive the task order from it. No roadmap → `.no-roadmap` marker, order by dependencies then priority.
 > 4. Turn `inbox/tests.json` into one markdown file per test under `requirements/tests/` (the QA Engineer's single source of truth), or the `.no-tests` marker when it is empty by design.
-> 5. Write one work package per task and role, and the conductor summaries.
-> Report back: the ordered task list with the reason for the order, the roadmap document you used (or that none exists), the work-package paths, and every gap or risk you found.
+> 5. Write one work package per task and role, and the conductor summaries. Every work package's `## Verbatim Source Material` section carries the acceptance criteria, constraints, and ordering/sequencing statements from the story AND the task copied word for word — never paraphrased — and its `## Session Inputs` section lists every mockup or attachment staged under `inbox/input-sources/`, naming any that could not be read.
+> Report back: the ordered task list with the reason for the order, the roadmap document you used (or that none exists), the work-package paths, every session-only task found and not yet confirmed, every unreadable mockup/attachment, and every other gap or risk you found.
 
 ## Phase 2 — Confirm the plan (the one mandatory human touchpoint)
 
@@ -124,17 +154,19 @@ Then present, in this order, and **wait**:
 1. **The ordered task list** — one line per task, with what it delivers.
 2. **Where the order comes from** — the roadmap document by name, or "no roadmap found: ordered by dependencies, then priority". Two distinct questions, in order: first, *is this the right document?* — a retrieved doc is a candidate, so have the user confirm it is the roadmap they mean. Then, once confirmed, its order is the **default**: if it conflicts with a task's own steps, the roadmap wins — say so out loud. The user may still override the order explicitly; what you must never do is silently pick the roadmap over an order the user stated, or silently pick your own over the roadmap.
 3. **The dispatch budget** — a **floor**, not a cap: `1 + tasks × 3` (one Technical Lead plan already spent, plus engineer + QA + review for each task; the closing report is your own message, not a dispatch). On top of that, budget for what the run may still need and cannot pre-count: **up to two repair dispatches** per failing task, and a **Security Engineer** for each task that warrants one. Present the floor and these add-ons together so the confirmed number is not one a single failing task blows through. The run **stops between tasks** for your go-ahead; offer the alternative (run through, report at the end) rather than assuming it.
-4. **Gaps** — a task with no acceptance criteria, a story with no tests, a missing blueprint. These do not block, but they are the things that will make the review inconclusive.
+4. **Gaps** — a task with no acceptance criteria, a story with no tests, a missing blueprint, a session-only task not yet confirmed for use, or a mockup/attachment the engineer cannot read. These do not block, but they are the things that will make the review inconclusive.
 
 The user confirms or adjusts the order, the budget, and the stop-between-tasks default before a single line of code is written.
+
+**When the user takes a session-only task**, it has no work package yet. Before Phase 3: fetch it and its story, requirements, tests and session input sources exactly as Step 1a does, stage them in the inbox, record the user's confirmation in `inbox/sessions.md`, and dispatch the planner again (count it in the budget) to write its packages and the new order. Show that order and wait. Never dispatch an engineer on a task whose work package has no `## Verbatim Source Material`.
 
 ## Phase 3 — Implement, task by task
 
 For each task, in the confirmed order:
 
-1. **`Software Engineer`** — brief it with its work-package path, `fairmind-tdd`, and the acceptance criteria. It writes its own journal; the `SubagentStop` hook refuses its completion otherwise.
+1. **`Software Engineer`** — brief it with its work-package path, `fairmind-tdd`, and the acceptance criteria. It implements the `## Verbatim Source Material` section's criteria and constraints exactly, and preserves the integration order/sequencing/loop structure the story or task describes — a deviation is flagged back to you, never made silently. It writes its own journal; the `SubagentStop` hook refuses its completion otherwise.
 2. **`QA Engineer`** — brief it with the test files under `${FAIRMIND_BASE}/requirements/tests/`. It reads them from disk; it does not re-query Fairmind.
-3. **`Code Reviewer`** — the diff for this task against its acceptance criteria.
+3. **`Code Reviewer`** — the diff for this task against the work package's `## Verbatim Source Material` section, built into an explicit checklist with one entry per criterion/constraint, checked off item by item. It also confirms the diff preserves the order/sequencing/loop structure from that section; a change there is reported to you as a finding, not waved through because the checks still pass.
 4. **`Security Engineer`** — **only when the task touches** authentication, authorization, secrets, cryptography, payments, personal data, or an externally-reachable input. Say why you did or did not engage it; do not run it by reflex.
 5. **Fixes** — send failures back to the `Software Engineer` with a targeted fix package, at most **twice**. Still failing after the second round means the problem is not a coding slip: stop the task, summarise what fails and the two attempts, and hand it to the user. Do not keep re-dispatching.
 6. **Stop** and report the task's outcome before starting the next one, unless the user chose run-through.

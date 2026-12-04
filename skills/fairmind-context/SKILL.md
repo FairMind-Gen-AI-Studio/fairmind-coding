@@ -66,9 +66,23 @@ row, so it is the only local record of WHICH row was bound.
 1. Use `mcp__Fairmind__Studio_get_task` with task_id
 2. Extract:
    - Implementation plan
-   - Task status
+   - Task status — read the **effective** status as `implementation.state`, falling back
+     to `status`, falling back to `ready` when neither is present. That is what Studio
+     itself shows; the raw `status` field alone can be stale. Prefer an `effectiveStatus`
+     field when the task payload carries one (a later MCP addition — do not assume every
+     task payload has it yet).
    - Assigned agent role
    - Dependencies
+
+**A project-level task listing that comes back empty, or whose tasks all read a non-ready
+status, is not proof there is no ready work.** `Studio_list_tasks_by_project` only
+surfaces tasks saved to the project context; a task created inside a Studio work session
+and not yet saved there is invisible to it by design. Before reporting "no ready tasks":
+list the sessions the user can see (`mcp__Fairmind__General_list_work_sessions`), and for
+the relevant or recently active ones, the tasks staged from
+`mcp__Fairmind__Studio_list_tasks_by_session`. Report any session-only task you find —
+which session it lives in, and that it is not saved to the project context — and ask the
+user whether to use it, rather than concluding the search is complete.
 
 ### Step 4: Gather User Story Context (if user_story_id available)
 

@@ -205,7 +205,11 @@ the full field-by-field contract and worked examples per type in `check-types.md
    `--emit` exits `0` on **mechanical** success regardless of admission verdicts — a
    partially-quarantined admission is a normal outcome, not a failure; read `quarantine[]`
    in the written `loop-state.json` and re-author any quarantined check (`admit_check.py`,
-   named `gate_failed` reason) before arming. `--emit` never arms the loop — arming is
+   named `gate_failed` reason) before arming. An `exit_code` or `stdout_regex` check is expected to be quarantined
+   at `red_first` straight after `--emit`: its test does not exist yet and it declares no
+   `admission.red_marker` (the literal string its failing assertion prints). The checker authors
+   the test, sets the marker on the descriptor and re-admits it — `/fairmind-loop` Phase 0b.
+   A descriptor you draft here may leave the marker out; do not invent one for a test nobody has written. `--emit` never arms the loop — arming is
    `/fairmind-loop`'s own step (`run_gate_checks.py --arm`), which additionally refuses any
    HARD criterion left uncovered.
 

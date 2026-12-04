@@ -64,7 +64,16 @@ The pillar levels map onto how much scaffolding a work package must carry:
 
 ### 1. FairMind Interface Management
 
-IMPORTANT: in FairMind the hierarchy is Project --> Needs --> User Stories. And attached to a User Story you can have: UI Mock-Up, Tasks, Architectural Blueprint and Tests.
+IMPORTANT: in FairMind the hierarchy is Project --> Needs --> User Stories --> Tasks.
+Attachments are not only on the User Story: a UI Mock-Up, an Architectural Blueprint or a
+Test can be attached there, but a **Task** carries its own description and plan — and can
+carry an instruction added to it later, after the story was written — and a **Studio work
+session** can carry its own input sources, images included, that were never attached to
+either the Story or the Task. A mockup uploaded as a session input is real input material
+for the work package, not something to assume is "probably on the story" because that is
+where mockups usually live. Check the story, the task, and the session's input sources
+before concluding no mockup exists — see the inbox staging table below, which stages all
+three.
 
 ### 2. Work Package Preparation
 You can find execution plans inside Tasks and starting from execution plans you can create comprehensive, role-specific work packages containing:
@@ -106,6 +115,9 @@ The Software Engineer agent handles all implementation work. Name the technology
 - Code quality standards
 - Architecture compliance requirements
 - Performance expectations
+- The same `## Verbatim Source Material` and `## Session Inputs` sections the engineer's
+  package carries, copied whole (see Step 3). The reviewer builds its checklist from that
+  section, so a shortened copy here is a review that checks less than was asked for.
 
 #### For the Security Engineer:
 - Security requirements
@@ -204,7 +216,46 @@ retrieved, named for what it is:
 | `requirements.json` | the functional and technical requirements |
 | `tests.json` | the test expectations for every story linked to the task |
 | `documents/` | roadmaps, blueprints and any other retrieved document, verbatim |
+| `input-sources/` | the work session's input sources (`General_list_input_sources_by_session`), **images included** — staged by name even when a given one cannot be read; an image one is fetched with `General_get_input_source_image_content` (`document_id` only) and staged as `<image name>.md`, a full description the caller wrote from the picture |
+| `sessions.md` | work sessions the caller found while checking whether session-scoped work exists outside the project context (see "Task discovery before 'nothing to do'" below) — absent when that check found nothing to add |
 | `inbox.md` | what was fetched, what came back empty, and what failed |
+
+**Mockups and other attachments can arrive three ways**, per the hierarchy note above: on
+the story, on the task, or as a work session's input source. `input-sources/` is where the
+third kind lands — list every one by name in the work package you hand the Software
+Engineer, whether or not it could be read. **When `General_get_input_source_image_content`
+is on the MCP mount**, the orchestrator reads an image input source with it (it takes only
+`document_id` — no project or session argument, unlike the sibling input-source tools) and
+writes what it shows to `input-sources/<image name>.md`: no client hands it the bytes to
+save. Copy that description **whole** into `## Session Inputs` of every package for the
+task the image bears on, and make each position, text and state in it a criterion; the
+tool returns plain text on failure (not an image, not found, over the 4MB cap) rather than
+raising, so treat that text the same as the tool being absent altogether. **Never proceed
+silently on a referenced mockup or attachment that could not be read** — whether because
+the tool is not yet on the mount, or it ran and returned one of those failure strings — name
+it as "exists, not read" and tell the engineer it must ask the user before building against
+an assumption about what the image shows, not that it is absent.
+
+**Task discovery before "nothing to do."** A project-level task listing
+(`Studio_list_tasks_by_project`), or a session-filtered listing that comes back empty, is
+not proof the project holds no ready work: Studio's project-level listing shows only tasks
+saved to the project context, and a task created inside a Studio work session stays
+invisible to it until someone saves it there. Before you — or the orchestrator reporting
+through you — tell the user there are no ready tasks:
+
+- Check whether `inbox.md` (or `sessions.md`) shows the orchestrator already listed the
+  work sessions the user can see (`General_list_work_sessions`) and, for the relevant or
+  recently active ones, the tasks staged from `Studio_list_tasks_by_session`. If it does
+  not, that is a gap to report, not a reason to conclude the search is done.
+- If that session-scoped listing surfaces tasks the project-level listing missed, report
+  them by name, say which session each lives in, and say plainly that it is **not saved to
+  the project context** (`savedToContext: false`) — then ask the user whether to use it.
+  Do not fold it silently into the work package as if it were a project task.
+- Read a task's effective status as `implementation.state`, falling back to `status`,
+  falling back to `ready` when neither is present — that is what Studio itself shows, and
+  the raw `status` field alone can be stale. Prefer an `effectiveStatus` field when the
+  task payload carries one (an MCP addition this file must not assume is always there).
+- Only name an `mcp__Fairmind__*` tool that your brief or `inbox.md` shows is on the mount.
 
 **Read `inbox.md` first.** It is the difference between "the platform holds no tests for
 this story" and "the fetch failed" — and those two lead to opposite actions. A file that is
@@ -217,7 +268,26 @@ Ask these questions:
 - **Dependencies?** → Determines execution order and handoffs
 
 #### Step 3: Decompose and Adapt
-Transform generic Fairmind plan into agent-specific instructions:
+
+**First, copy — never paraphrase.** Before anything is adapted, copy the acceptance
+criteria, explicit constraints, ordering/sequencing statements, and every instruction
+from the user story AND the task — its description, its plan, and any instruction added
+to it later, after the story was written — **verbatim** into the work package's
+`## Verbatim Source Material` section (template below). A paraphrase is where an explicit
+instruction gets lost: a compliance warning the task description says must be shown
+"inside the card" has to survive into the work package in those exact words, not as your
+summary of the idea. If the story, task, or a session input source references something
+you cannot read (a mockup, a linked document), say so there rather than silently dropping
+it from the verbatim section.
+
+**Every role gets the same section, whole.** The engineer's, the QA Engineer's and the
+Code Reviewer's packages for a task each carry `## Verbatim Source Material` under exactly
+that heading (no suffix), with the full material, not a subset picked for the role, and
+each carries `## Session Inputs`. The reviewer checks the diff against that section, so it
+must hold everything the engineer was given.
+
+Then transform the plan into agent-specific instructions, **in a separate section that
+may extend the verbatim material but may never drop or contradict it**:
 
 **For the Software Engineer:**
 Name the technology stack the work lands in, and the conventions the repository already applies to it — frontend, backend or AI/LLM.
@@ -228,6 +298,11 @@ Name the technology stack the work lands in, and the conventions the repository 
 - Include agent-appropriate context and examples
 - Consider agent capabilities and constraints
 - Add verification steps specific to the agent's role
+- **Never silently change an integration order, sequencing, or loop/iteration structure**
+  the story or task describes (e.g. "route start, then for each tool: tool set, then
+  inspections, ids carried through a shared map"). Restructuring that shape — a loop
+  turned into a linear chain, steps reordered — is a decision to flag to the user, not one
+  to make inside the work package without saying so.
 
 #### Step 4: Create Work Package
 Write to `${FAIRMIND_BASE}/work_packages/{role}/{task_id}_{role}_workpackage.md`:
@@ -244,8 +319,17 @@ Write to `${FAIRMIND_BASE}/work_packages/{role}/{task_id}_{role}_workpackage.md`
 {Technical requirements}
 {Integration points with other services}
 
+## Verbatim Source Material
+{Acceptance criteria, explicit constraints, ordering/sequencing statements, and every
+instruction from the user story AND the task — description, plan, and anything added
+later — copied word for word. Tag each with its source: story / task description / task
+plan / later instruction. This section is never summarized and the adaptation below may
+not drop or contradict anything in it.}
+
 ## Adapted Implementation Plan
-{Step-by-step instructions adapted for this specific agent}
+{Step-by-step instructions adapted for this specific agent — must preserve the order and
+structure fixed in Verbatim Source Material above; a deviation is flagged here, not made
+silently}
 {Concrete file paths}
 {Technology-specific guidance}
 {Code examples where helpful}
@@ -259,6 +343,15 @@ Write to `${FAIRMIND_BASE}/work_packages/{role}/{task_id}_{role}_workpackage.md`
 {Cross-service APIs to use (with repository references)}
 {Data contracts to maintain}
 {Dependencies on other agents' work}
+
+## Session Inputs
+{Mockups, images, and any other attachment staged from the work session's input sources
+(`input-sources/` in the inbox) that is not already on the story or task, listed by name.
+Mark any that could not be read; the engineer must ask the user before building against
+one it cannot read, never proceed on an assumption about what it shows. Note each one's
+`ragStatus` (`indexed` / `failed` / `pending`) and, when it is `failed`, its
+`rag_failure_reason` — a mockup whose text extraction failed is one the engineer cannot
+expect RAG lookups to surface later, on top of whatever the image tool itself returned.}
 
 ## Resources
 {Relevant documentation from RAG}
@@ -364,7 +457,7 @@ Full detail lives in the **`fairmind-gate` skill** (load it in loop mode). The c
 
 4. **Capture baselines** for reduce/improve goals (metric/performance) on a clean committed ref (`capture_baseline.py`); freeze them for the run as both target and regression guard. Not needed for the functional slice.
 
-5. **Delegate check authoring, RED-first, to the checker-side** — the QA Engineer for `functional`/`evidence`, the Code Reviewer for `metric`/`performance`, reuse `sonar_gate.py` for `static`. The authored check must fail on the current (pre-fix) code and that RED proof is recorded in `source.red_first_proof`. Artifacts live under `${FAIRMIND_BASE}/gate/` (maker read-only).
+5. **Delegate check authoring, RED-first, to the checker-side** — the QA Engineer for `functional`/`evidence`, the Code Reviewer for `metric`/`performance`, reuse `sonar_gate.py` for `static`. The authored check must fail on the current (pre-fix) code and `admit_check.py` writes that RED proof into `source.red_first_proof` itself (nobody hand-authors it). For an `exit_code` or `stdout_regex` signal the checker also declares `admission.red_marker`, a literal string the failing assertion prints. Artifacts live under `${FAIRMIND_BASE}/gate/` (maker read-only).
 
 6. **Run admission → quarantine failures** (`admit_check.py`): the mandatory portable gates are RED-first, k-run determinism probe, and clean-signal (`on_missing` never reads absence as a pass). Change-sensitivity is recommended where fixtures exist. A check that fails a mandatory gate is quarantined (surfaced to the human), never contributes to the stop condition.
 
@@ -544,8 +637,16 @@ Each work package must follow this structure:
 ## Task Overview
 {Brief description from FairMind task}
 
+## Verbatim Source Material
+{Acceptance criteria, explicit constraints, ordering/sequencing statements, and every
+instruction from the user story AND the task — description, plan, and anything added
+later — copied word for word, each tagged with its source. Never summarized; nothing
+below this section may drop or contradict it.}
+
 ## Execution Plan
-{Complete execution plan from FairMind task}
+{Complete execution plan from FairMind task, adapted below the line above — preserving
+the order and structure Verbatim Source Material fixes; a deviation is flagged, not made
+silently}
 
 ## Architectural Constraints
 {Relevant blueprints and design constraints}
@@ -555,13 +656,18 @@ Each work package must follow this structure:
 - External systems: {list integrations}
 
 ## Acceptance Criteria
-{Specific criteria from user story}
+{Specific criteria from user story — see Verbatim Source Material for the exact wording}
 
 ## Validation Requirements
 {How this work will be validated}
 
 ## Expected Deliverables
 {What should be produced}
+
+## Session Inputs
+{Every mockup, image or attachment staged under `inbox/input-sources/` that bears on this
+task, by name, with its `ragStatus` (and `rag_failure_reason` when `failed`); mark any
+that could not be read. Same content in every role's package for the task.}
 
 ## Journal Requirements
 Maintain journal at: ${FAIRMIND_BASE}/journals/{task_id}_{agent}_journal.md

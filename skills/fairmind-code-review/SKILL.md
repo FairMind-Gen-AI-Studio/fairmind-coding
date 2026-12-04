@@ -75,6 +75,12 @@ Create comparison checklist:
 
 **Step 5: Build verification checklist**
 
+**When the work package carries a `## Verbatim Source Material` section, build the
+checklist from it first** — one explicit entry per acceptance criterion, constraint, and
+ordering/sequencing statement it quotes verbatim from the story and the task — then add
+whatever `fairmind-context` gathered on top. The verbatim section is the more reliable
+source precisely because nothing has paraphrased it yet.
+
 Create checklist from gathered context:
 
 ```markdown
@@ -113,6 +119,11 @@ For each checklist item:
 2. Verify it meets the requirement
 3. Check for edge cases and error handling
 4. Mark as ✓ (complete), ✗ (missing), or ⚠ (partial)
+
+**Never change scope while checking.** If Verbatim Source Material fixes an integration
+order, a sequencing rule, or a loop/iteration structure, the diff must implement that same
+shape — a restructuring (a loop turned into a linear chain, steps reordered) is marked ✗
+and reported as a finding, not accepted because the behaviour still passes.
 
 ### LAYER 3: Cross-Repository Verification
 

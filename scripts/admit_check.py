@@ -19,6 +19,16 @@ Mandatory, portable gates (no OS/sandbox dependency):
                     rejected regardless of the live value (anti-tautology,
                     unchanged), and a live-GREEN check is rejected regardless of
                     any recorded proof (unchanged).
+                    A RED that is only an EXIT CODE (or a regex over stdout,
+                    which a collection error's digits satisfy) proves nothing
+                    about WHICH assertion failed: a runner that never ran
+                    anything exits non-zero too. So for `exit_code` and
+                    `stdout_regex` the author declares `admission.red_marker`,
+                    a literal string the failing assertion prints, and every
+                    probe run must contain it (`stdout_json` / `file_json`
+                    already prove the check produced a document; a marker
+                    declared there is still enforced). A 126/127/signal-kill
+                    exit is refused as "never ran" for every signal source.
   - determinism   : run the check probe_k times now; identical signal each time
 
 Recommended (needs per-check fixtures → protects adoption, not mandatory):
@@ -62,18 +72,37 @@ import run_gate_checks as roc  # noqa: E402
 
 
 def probe_signal(check, cwd, k):
-    """Run the check k times, returning (values, error). error is set when a
-    run yields no signal (which itself fails admission — a clean signal must be
-    present to certify determinism)."""
+    """Run the check k times, returning (values, error) — `probe_runs` without
+    the per-run evidence the RED-first gate needs."""
+    values, error, _runs = probe_runs(check, cwd, k)
+    return values, error
+
+
+def probe_runs(check, cwd, k, marker=None):
+    """Run the check k times, returning (values, error, runs). error is set when
+    a run yields no signal (which itself fails admission — a clean signal must be
+    present to certify determinism).
+
+    `runs` carries, per completed run, only what the RED-first gate needs and
+    nothing of the check's output: `{"returncode": int, "marker_seen": bool}`.
+    `marker_seen` is a plain substring test of `marker` against the run's stdout
+    or stderr (never a string joined across them)."""
     values = []
+    runs = []
     for _ in range(max(1, k)):
         run = roc.run_command(check, cwd, tier="B")  # admission is Tier-B/portable
         if run["timed_out"]:
-            return values, "check timed out during admission probe"
+            return values, "check timed out during admission probe", runs
+        runs.append({
+            "returncode": run.get("returncode"),
+            "marker_seen": marker is not None
+                           and (marker in (run.get("stdout") or "")
+                                or marker in (run.get("stderr") or "")),
+        })
         try:
             values.append(roc.extract_signal(check, run))
         except roc.MissingSignal as exc:
-            return values, f"missing signal during admission probe: {exc}"
+            return values, f"missing signal during admission probe: {exc}", runs
         except (ValueError, TypeError):
             # Defence in depth, not the primary path: `gate_clean_signal` refuses
             # an unrecognised `value_type` before this runs. What survives to here
@@ -88,8 +117,28 @@ def probe_signal(check, cwd, k):
             # which here is the check's own stdout, and an admission reason is
             # persisted into `loop-state.json` — which a downstream harvest may copy
             # whole off the machine. Fix the predicate, not the site.
-            return values, roc._uncoercible_reason(check, "signal during admission probe")
-    return values, None
+            return values, roc._uncoercible_reason(check, "signal during admission probe"), runs
+    return values, None, runs
+
+
+def _red_marker(check):
+    """The `admission.red_marker` a check declares, as (marker, error).
+
+    `admission` and the field are author-supplied input that can be present and
+    the wrong type (see `gate_sensitivity`'s HARDENING note), so neither is
+    trusted: a non-dict `admission`, an absent field and an explicit null all
+    mean "nothing declared" (marker None, no error); anything else must be a
+    non-empty string or it is refused naming the expected shape. The marker is a
+    LITERAL substring, never a regex."""
+    admission = check.get("admission")
+    if not isinstance(admission, dict) or admission.get("red_marker") is None:
+        return None, None
+    marker = admission["red_marker"]
+    if isinstance(marker, str) and marker.strip():
+        return marker, None
+    return None, ("admission.red_marker must be a non-empty string — a literal substring "
+                  f"(not a regex) the failing assertion prints; got {type(marker).__name__}"
+                  + (" (empty)" if isinstance(marker, str) else ""))
 
 
 def _unevaluated(gates):
@@ -150,7 +199,82 @@ def _current_commit(cwd):
     return sha or None
 
 
-def gate_red_first_live(check, values, cwd):
+def _exec_crash_shape(returncode):
+    """Classify a raw exit code as "the command itself never ran / was killed",
+    shared by controls and RED-first. Returns (kind, detail) or None.
+    `kind` is "exec" (POSIX 126/127 — detail says which) or "signal": a
+    `returncode < 0` direct kill (Python's report), or `129 <= returncode <= 192`,
+    the `128 + signal` a shell exits with when its CHILD was killed by signal
+    1..64. 128 itself (git's fatal code) and 193..255 (`exit -1` is 255,
+    `sys.exit(-1)` likewise) are ordinary exits and are NOT crashes; this
+    applies to controls too. The control-only reserved code 2 is NOT here: it is
+    a convention of authored controls, and an ordinary failing assertion may
+    legitimately exit 2."""
+    if returncode in (126, 127):
+        return "exec", ("found but not executable" if returncode == 126
+                        else "command not found")
+    if isinstance(returncode, int) and (returncode < 0 or 129 <= returncode <= 192):
+        return "signal", f"returncode={returncode}"
+    return None
+
+
+# Signal sources whose value is read from the check's OWN text or code, so a
+# runner that never ran can still yield a value (an exit code of 1, digits in a
+# collection error). Only these need `admission.red_marker`. `stdout_json` and
+# `file_json` need a well-formed document at a selector, which a runner that
+# never ran does not produce.
+_MARKER_REQUIRED_SIGNALS = ("exit_code", "stdout_regex")
+
+
+def _genuine_red_reason(check, runs, marker):
+    """None when the probe's RED is a genuine one, else the reason it is not.
+
+    An exit code (or a regex over stdout) cannot carry "which assertion was
+    red", so such a signal is held to a marker; every signal source is held to
+    the crash floor:
+
+      - crash floor : no run exited 126/127 or died to a signal — the command
+        never ran, whatever the signal and the marker say;
+      - marker      : for `exit_code` / `stdout_regex`, `admission.red_marker`
+        must be declared. `stdout_json` / `file_json` are exempt (a runner that
+        never ran produces no such document). A marker that IS declared is
+        enforced for every source, and must be in EVERY run's stdout+stderr.
+
+    🔴 NO REASON QUOTES THE CHECK'S OUTPUT. These reasons are written into
+    `loop-state.json`, which leaves the machine; the marker is the author's own
+    descriptor text and may be quoted, stdout/stderr never (see
+    `roc._uncoercible_reason`). `runs` holds only return codes and booleans."""
+    source = roc.declared_signal_source(check)
+    for run in runs:
+        crash = _exec_crash_shape(run["returncode"])
+        if crash:
+            kind, detail = crash
+            what = (f"exited {run['returncode']} ({detail})" if kind == "exec"
+                    else f"was killed by a signal ({detail})")
+            return (f"the check {what} — the command never ran, so its result says "
+                    "nothing about the assertion it is admitted for")
+    if marker is None and source in _MARKER_REQUIRED_SIGNALS:
+        shown = "an exit code" if source == "exit_code" else "a regex over its stdout"
+        return (f"the check is RED by {shown} alone, and that cannot say WHICH "
+                "assertion failed: a runner that never ran anything exits non-zero "
+                "and prints digits too. Declare admission.red_marker — a literal string the "
+                "failing assertion prints (unittest prints 'FAIL: test_x', pytest "
+                "'FAILED path::test_x', or use the assertion's own message) — and make "
+                "the check print it; or signal through stdout_json / file_json instead "
+                f"of {source}")
+    if marker is None:
+        return None
+    missing = sum(1 for run in runs if not run["marker_seen"])
+    if missing:
+        shown = marker if len(marker) <= 80 else marker[:77] + "..."
+        return (f"the check is RED but its output does not contain the declared "
+                f"admission.red_marker {shown!r} in {missing} of {len(runs)} "
+                "probe runs, so it failed without reaching the assertion it is admitted for "
+                "(a missing runner, an import error, an unmet precondition)")
+    return None
+
+
+def gate_red_first_live(check, values, cwd, runs, marker):
     """RED-first, verified live — the probe result is the sole source of
     truth. A recorded source.red_first_proof.red_value is OPTIONAL INPUT:
 
@@ -170,6 +294,9 @@ def gate_red_first_live(check, values, cwd):
                   say: a valid recorded RED proof does not admit a check that
                   is live-GREEN right now. A human-recorded proof is never
                   overwritten.
+
+    Live-RED is necessary, not sufficient: `_genuine_red_reason` also decides
+    (`runs` and `marker` come from `probe_runs` / `_red_marker`).
     """
     proof = check.get("source", {}).get("red_first_proof") or {}
     predicate = check.get("predicate", {})
@@ -186,20 +313,23 @@ def gate_red_first_live(check, values, cwd):
             return False, f"cannot evaluate red_value against predicate: {exc}"
         if recorded_passes:
             return False, "recorded red_value satisfies the predicate — not a RED proof"
-        if live_passes:
-            return False, (f"check is already GREEN on current code (value={values[0]}) — RED-first "
-                           "not satisfied (tautological, or the code already passes)")
-        return True, f"RED on current code (value={values[0]}); recorded red_value={proof['red_value']}"
 
-    # No recorded proof: absent is legal — the live probe alone decides, and a
+    # Absent recorded proof is legal: the live probe alone decides, and a
     # live-RED result is admitted with the engine recording what it observed.
     if live_passes:
         return False, (f"check is already GREEN on current code (value={values[0]}) — RED-first "
                        "not satisfied (tautological, or the code already passes)")
+    not_genuine = _genuine_red_reason(check, runs, marker)
+    if not_genuine:
+        return False, not_genuine
+    if "red_value" in proof:
+        return True, f"RED on current code (value={values[0]}); recorded red_value={proof['red_value']}"
     check.setdefault("source", {})["red_first_proof"] = {
         "commit": _current_commit(cwd),
         "red_value": values[0],
     }
+    if marker is not None:
+        check["source"]["red_first_proof"]["red_marker_seen"] = True
     return True, f"RED on current code (value={values[0]}); recorded by the engine at admission"
 
 
@@ -248,16 +378,9 @@ def _control_crash_reason(returncode):
 
       - the reserved `CONTROL_ERROR_EXIT_CODE` (2) — an authored control's
         own "CONTROL ERROR" convention (see guard_gate_eval_control.sh).
-      - 126 / 127 — POSIX shell exec-failure codes ("found but not
-        executable" / "command not found"): the control's command never
-        even started, let alone ran the intended assertion.
-      - `returncode < 0` — Python's `subprocess` reports a direct child
-        killed by a signal this way on POSIX (e.g. -11 for a self-inflicted
-        SIGSEGV).
-      - `returncode >= 128` — the alternate `128 + signal` convention some
-        shells/wrappers use when a signal kills a DESCENDANT rather than the
-        immediate child (e.g. a shell that propagates a killed subprocess's
-        status instead of dying itself).
+      - the shapes `_exec_crash_shape` recognises (shared with RED-first): 126 /
+        127 (exec failure — the command never even started) and a signal
+        kill, `returncode < 0` or `129..192`.
 
     RESIDUAL LIMIT (deliberately not caught here, and cannot be by exit code
     alone): a control that crashes by exiting exactly 1 — e.g. an uncaught
@@ -270,11 +393,11 @@ def _control_crash_reason(returncode):
     if returncode == CONTROL_ERROR_EXIT_CODE:
         return (f"exited with the reserved control-error code {CONTROL_ERROR_EXIT_CODE} "
                 "(a harness/control crash, not a genuine predicate outcome)")
-    if returncode in (126, 127):
-        which = "found but not executable" if returncode == 126 else "command not found"
-        return (f"exited {returncode} (shell exec failure — {which} — the control never "
+    shape = _exec_crash_shape(returncode)
+    if shape and shape[0] == "exec":
+        return (f"exited {returncode} (shell exec failure — {shape[1]} — the control never "
                 "ran the intended assertion at all)")
-    if isinstance(returncode, int) and (returncode < 0 or returncode >= 128):
+    if shape:
         return f"was killed by a signal (returncode={returncode}), not a clean predicate outcome"
     return None
 
@@ -289,7 +412,7 @@ def gate_sensitivity(check, cwd):
     sensitive. `_control_crash_reason` (see its docstring for the full list
     and rationale) recognizes: the reserved `CONTROL_ERROR_EXIT_CODE` (2); a
     shell exec failure (126/127, "not executable" / "command not found");
-    or a signal kill (`returncode < 0` or `>= 128`, covering both
+    or a signal kill (`returncode < 0` or `129..192`, covering both
     conventions a subprocess can report one under). Read through
     `eval_predicate` alone, ANY of these shapes is indistinguishable from a
     control that cleanly failed a `== 0`-shaped predicate: both simply fail
@@ -382,8 +505,8 @@ def gate_sensitivity(check, cwd):
         crash_reason = _control_crash_reason(run.get("returncode"))
         if crash_reason is not None:
             return "failed", (
-                f"{label} control {crash_reason} — sensitivity cannot be certified: "
-                f"stderr={run.get('stderr', '')[:300]!r}")
+                f"{label} control {crash_reason} — sensitivity cannot be certified "
+                "(the control's output is withheld: it is persisted into loop-state.json)")
         try:
             value = roc.extract_signal(probe, run)
         except (ValueError, TypeError) as exc:
@@ -606,9 +729,17 @@ def admit_one(check, state_root, work_dir):
         # is already known bad buys nothing.
         return _finalize(check, _unevaluated(gates), failed)
 
+    # A malformed `admission.red_marker` is refused from the descriptor alone,
+    # before anything runs — the same short-circuit as clean_signal above.
+    marker, marker_err = _red_marker(check)
+    if marker_err:
+        gates["red_first"] = False
+        fail("red_first", marker_err)
+        return _finalize(check, _unevaluated(gates), failed)
+
     # One live probe shared by the determinism and RED-first (live) gates.
     k = int(check.get("determinism", {}).get("probe_k", roc.DEFAULT_CONFIRMATION_K))
-    values, probe_err = probe_signal(check, work_dir, k)
+    values, probe_err, runs = probe_runs(check, work_dir, k, marker)
     if probe_err:
         gates["determinism"] = False
         fail("determinism", probe_err)
@@ -619,7 +750,7 @@ def admit_one(check, state_root, work_dir):
         gates["determinism"] = det_ok
         if not det_ok:
             fail("determinism", f"non-deterministic signal across {k} runs: {values}")
-        rf_ok, rf_reason = gate_red_first_live(check, values, work_dir)
+        rf_ok, rf_reason = gate_red_first_live(check, values, work_dir, runs, marker)
         gates["red_first"] = rf_ok
         if not rf_ok:
             fail("red_first", rf_reason)
@@ -643,9 +774,23 @@ def main(argv=None):
                               "already admitted and unchanged (default: skip it).")
     args = parser.parse_args(argv)
 
+    # Load and probe run WITHOUT the lock: admission has no overall deadline
+    # (timeout_s x probe_k x checks), so holding it would let a queued Stop
+    # outlast the lock wait and be allowed through unevaluated. The load records
+    # the file's fingerprint; only the final save takes the lock, and there
+    # `save_state` compares and replaces in one critical section. A writer that
+    # saved in between makes this run refuse with StateChangedOnDisk (exit 1,
+    # re-run admission) instead of overwriting it.
+    try:
+        return _admit(args)
+    except roc.StateChangedOnDisk:
+        roc.report_state_changed_on_disk(args.state)
+        return 1
+
+
+def _admit(args):
     state_root = args.cwd or os.getcwd()
-    with open(args.state, encoding="utf-8") as fh:
-        state = json.load(fh)
+    state = roc.load_state(args.state)
 
     # A check must be admitted against the SAME tree the running
     # gate (`run_gate_checks.run_gate`) will evaluate it on, never blindly the
@@ -710,7 +855,10 @@ def main(argv=None):
     # file + os.replace), never in place: a write that dies halfway through an in-place
     # truncation leaves no loop at all, and admission is the write that FIRST populates
     # the file, so there is nothing to recover it from.
-    roc.save_state(args.state, state)
+    with roc.state_write_lock(args.state) as proceed:
+        if not proceed:
+            return 1  # the lock helper has said why; nothing was written
+        roc.save_state(args.state, state)
 
     for cid, status in summary:
         print(f"admit_check: {cid} → admission={status}", file=sys.stderr)

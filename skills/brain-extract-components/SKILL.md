@@ -240,6 +240,14 @@ with the `node_id`:
 - `conflict` — a record with this title exists and says something different. **Nothing was
   overwritten.** Show the person the difference; on a yes the component is sent again, whole,
   with `revises` set to the `node_id` the answer returned.
+- `possible_duplicates` — the component **was written**, and the brain names cards it may
+  duplicate. **Stop before the next call** and follow
+  `"${CLAUDE_PLUGIN_ROOT}"/skills/brain-record-decision/references/possible-duplicates.md`:
+  the cards it names are read with
+  `python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/_tell_report.py duplicates`, each is put to the
+  person as a question (the same thing, or a different thing), and on "the same thing" the
+  follow-up is built by `python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/_tell_report.py follow-up`.
+  An answer without the field changes nothing.
 - The blueprint's `related` entry has its own `state`: `created`, `updated`, `unchanged` or
   `proposed` is linked. `unavailable` (the blueprint's card was rejected or closed since the
   filing), `retry`, `over_cap` or **no entry at all** is not: **stop the remaining components**
@@ -259,8 +267,12 @@ the plugin", and do not send it again.
 - **Never send a status, a `retract` or a `same_as` to confirm anything**, and never present a
   component as confirmed. The recorded state is a proposal; a human confirms in the review
   queue.
+  The one `same_as` this skill sends is the person's own answer about a possible duplicate
+  (`possible_duplicates` above), never a confirmation.
 - **Never merge a duplicate.** A same-title record is the brain's to decide; this skill
-  reports it and sends no second call that folds one component into another.
+  reports it and sends no second call that folds one component into another. A possible
+  duplicate the brain names is the person's to settle: the `same_as` they chose links the two
+  and folds nothing.
 
 ## Step 7: Report
 

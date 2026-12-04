@@ -1,6 +1,6 @@
 ---
 description: Flush any unflushed Agentic Insights payloads (loop stats, agent decisions, harness-audit runs) to project-context and any decisions not yet sent to the company brain, on demand and independent of a loop close
-allowed-tools: Bash(python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/insights_flush_payload.py:*), Read, mcp__Fairmind__Insights_record_harness_audit, mcp__Fairmind__Insights_record_loop_stats, mcp__Fairmind__Insights_record_agent_decisions, mcp__Fairmind__Brain_tell
+allowed-tools: Bash(python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/insights_flush_payload.py:*), Bash(python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/_tell_report.py:*), Read, mcp__Fairmind__Insights_record_harness_audit, mcp__Fairmind__Insights_record_loop_stats, mcp__Fairmind__Insights_record_agent_decisions, mcp__Fairmind__Brain_tell
 ---
 
 # fairmind-sync-insights
@@ -60,6 +60,8 @@ whatever is pending.
    - `decisions` → `mcp__Fairmind__Insights_record_agent_decisions`
    - `audit` → `mcp__Fairmind__Insights_record_harness_audit`
    - `brain` → `mcp__Fairmind__Brain_tell`, one call per `brain.reports[]` entry (check the tool is in your tool list by name first; without it skip `brain`)
+
+   A `Brain_tell` answer that carries `possible_duplicates` is never asked about and never followed up here: read it with `python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/_tell_report.py duplicates` (`{"possible_duplicates": <the field, as returned>}` on stdin) and put each candidate's title and node id on the report line of that call.
 
    **`decisions` is a list of batches — one call per batch**, with that
    batch's own `repository`, `git_remote`, `session_ref` and `task_ref`. Decisions recorded

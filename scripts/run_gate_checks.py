@@ -29,6 +29,7 @@ import argparse
 import contextlib
 import fnmatch
 import hashlib
+import io
 import json
 import os
 import re
@@ -40,7 +41,7 @@ import textwrap
 import time
 from datetime import datetime, timezone
 
-# POSIX-only advisory file locking for `_state_write_lock` below. Guarded so
+# POSIX-only advisory file locking for `state_write_lock` below. Guarded so
 # the engine still imports on Windows, where `fcntl` is absent and the lock
 # degrades to a best-effort no-op (matching every other flock user in this
 # plugin: `_loop_ledger.py`, `_consent_authority.py`, `ambient_outbox.py`, ...).
@@ -171,7 +172,7 @@ DEFAULT_CONFIRMATION_K = 3
 # tighten this, never extend it.
 DEFAULT_DEADLINE_CAP_S = 540
 
-# How long an invocation waits for `_state_write_lock` before giving up without
+# How long an invocation waits for `state_write_lock` before giving up without
 # reading or writing the state. It must stay ABOVE DEFAULT_DEADLINE_CAP_S, so
 # only a holder that is alive but no longer progressing outlasts it, and BELOW
 # the Stop hook's 600s timeout, so a queued Stop answers before the hook kills
@@ -235,15 +236,41 @@ def resolve_state_path(args):
     return None, cwd
 
 
+class StateChangedOnDisk(Exception):
+    """`save_state` found loop-state.json different from what this invocation
+    loaded: a writer that did not take `state_write_lock` (a hand edit, an
+    editor tool) changed it in between. The snapshot in memory is stale, so
+    nothing was written."""
+
+
+# sha256 of the bytes this process last read from, or wrote to, each state
+# file, keyed by absolute path. `save_state` compares the file against it, so
+# an invocation never writes its snapshot over bytes it has not seen. Lives
+# for one process, which is one invocation of a verb or of the gate.
+_STATE_FINGERPRINTS = {}
+
+
+def _fingerprint(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
 def load_state(path):
-    with open(path, encoding="utf-8") as fh:
-        return json.load(fh)
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    state = json.loads(raw.decode("utf-8"))
+    _STATE_FINGERPRINTS[os.path.abspath(path)] = _fingerprint(raw)
+    return state
 
 
-def _atomic_write_json(path, data, prefix):
+def _atomic_write_json(path, data, prefix, verify=None):
     """Write `data` as JSON to `path` atomically: temp file in the SAME
     directory, then `os.replace`. A crash mid-write leaves either the old file
     or the new one, never a half-written one a reader would then mis-resolve.
+    Returns the sha256 of the bytes written.
+
+    `verify`, when given, is called after the temp file is staged and
+    immediately before the replace; if it raises, the temp file is removed and
+    `path` is left untouched.
 
     `prefix` names the temp file after what is being written, because this is
     now used for TWO different artifacts (loop-state.json and
@@ -252,21 +279,51 @@ def _atomic_write_json(path, data, prefix):
     `loop_open._atomic_write_json` and `loop_import`'s (which names this family
     in its own comment at loop_import.py:233); factored out here rather than
     copied a fourth time."""
+    buf = io.StringIO()
+    json.dump(data, buf, indent=2)
+    buf.write("\n")
+    raw = buf.getvalue().encode("utf-8")
     directory = os.path.dirname(os.path.abspath(path))
     fd, tmp = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=directory)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2)
-            fh.write("\n")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+        if verify is not None:
+            verify()
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
+    return _fingerprint(raw)
 
 
 def save_state(path, state):
-    """Atomic write: temp file in the same dir, then replace."""
-    _atomic_write_json(path, state, prefix=".loop-state.")
+    """Atomic write: temp file in the same dir, then replace.
+
+    When this process loaded `path` (`load_state`), the file must still hold
+    exactly the bytes that were read, or `StateChangedOnDisk` is raised and
+    nothing is written: a writer that cannot take `state_write_lock` changed
+    it meanwhile, and this snapshot would erase that change with no trace. The
+    comparison runs after the new file is staged, immediately before the
+    replace, so the window in which a foreign write can still be lost is the
+    gap between that read and `os.replace` — narrowed to microseconds, not
+    closed. The lock is what closes it, for every writer that takes it. With
+    no recorded fingerprint (a new file, a direct call) the write is
+    unconditional."""
+    key = os.path.abspath(path)
+    expected = _STATE_FINGERPRINTS.get(key)
+
+    def verify():
+        try:
+            with open(path, "rb") as fh:
+                current = _fingerprint(fh.read())
+        except OSError:
+            current = None
+        if current != expected:
+            raise StateChangedOnDisk(path)
+
+    _STATE_FINGERPRINTS[key] = _atomic_write_json(
+        path, state, prefix=".loop-state.", verify=verify if expected is not None else None)
 
 
 def _state_lock_path(state_path):
@@ -286,8 +343,19 @@ def _report_state_lock_timeout(lock_path, waited_s):
           f"(`lsof {lock_path}` lists who has it open) and retry", file=sys.stderr)
 
 
+def report_state_changed_on_disk(state_path):
+    """The one stderr message for a `StateChangedOnDisk`, shared by every engine
+    writer that catches it."""
+    print(f"loop-check: {state_path} was changed by a writer that did not take the "
+          "lock while this invocation was running. This invocation's result was "
+          "discarded and the state file was not written (checks it ran have "
+          "already run); run it again. If this repeats on every stop, something "
+          "the gate itself runs, such as a check command, is writing the state "
+          "file.", file=sys.stderr)
+
+
 @contextlib.contextmanager
-def _state_write_lock(state_path):
+def state_write_lock(state_path):
     """Serialize the ENTIRE read -> evaluate/mutate -> save cycle for one
     loop-state.json, across processes.
 
@@ -333,6 +401,14 @@ def _state_write_lock(state_path):
     one stderr line first: the cycle is then unserialized and the race above can
     recur, so it must not pass for a lock that was held. Only the no-`fcntl`
     host stays silent — that degrade is by design, not a fault.
+
+    Every engine writer of loop-state.json takes this one lock — the verbs and
+    the gate here, `admit_check.py` (around its final save only, because its
+    probes have no overall deadline and could outlast `STATE_LOCK_WAIT_S`),
+    `loop_worktree.py --create --state` and `loop_import.py --emit` (for its
+    own write only, never across the admission subprocess it spawns, which
+    locks the same file). A writer that CANNOT take it is caught by
+    `save_state` instead (see `StateChangedOnDisk`).
 
     A foreign session's plain Stop never reaches this lock — see
     `_stop_is_foreign`."""
@@ -451,6 +527,11 @@ VALUE_TYPES = tuple(sorted(_VALUE_TYPE_COERCERS))
 DEFAULT_VALUE_TYPE = "count"
 
 
+def declared_signal_source(check):
+    """The `signal.from` a check declares, or the default (the exit code)."""
+    return check.get("signal", {}).get("from", "exit_code")
+
+
 def declared_value_type(check):
     """The `signal.value_type` a check declares, or the default."""
     return check.get("signal", {}).get("value_type", DEFAULT_VALUE_TYPE)
@@ -502,7 +583,7 @@ def extract_signal(check, run):
     Raises MissingSignal when the value is absent (clean-signal guarantee).
     """
     signal = check.get("signal", {})
-    src = signal.get("from", "exit_code")
+    src = declared_signal_source(check)
     selector = signal.get("selector")
 
     if src == "exit_code":
@@ -3989,18 +4070,28 @@ def _dispatch(args, state_path, cwd):
         return EXIT_ALLOW_STOP  # foreign session → silent no-op, no mutation, no wait
 
     # Everything from here on is one read -> evaluate/mutate -> save cycle,
-    # serialized across processes by `_state_write_lock` (see its docstring
+    # serialized across processes by `state_write_lock` (see its docstring
     # for the race this closes). The lock is acquired BEFORE `load_state`, in
     # `_dispatch_locked`, not around this call — the read has to be inside it
     # too, or a lock guarding only the write would still let two invocations
     # load the same stale snapshot.
-    with _state_write_lock(state_path) as proceed:
+    with state_write_lock(state_path) as proceed:
         if not proceed:
             # The lock never came free; nothing was read or written. A plain Stop
             # lets the turn end — failing it would re-block every Stop behind the
             # same stuck holder — while a verb reports that it did not run.
             return EXIT_ALLOW_STOP if _is_plain_stop(args) else EXIT_INTERNAL_ERROR
-        return _dispatch_locked(args, state_path, cwd)
+        try:
+            return _dispatch_locked(args, state_path, cwd)
+        except StateChangedOnDisk:
+            # Plain Stop included: EXIT_INTERNAL_ERROR makes loop-check.sh block the
+            # stop and print this message, so the model stops again and the gate is
+            # evaluated afresh on what is now on disk. Allowing the stop would end a
+            # turn on a loop this run never judged; EXIT_ITERATE would claim a red
+            # verdict nobody recorded. Nothing was saved, so no pass, failure or
+            # budget spend comes from the stale snapshot.
+            report_state_changed_on_disk(state_path)
+            return EXIT_INTERNAL_ERROR
 
 
 # The only options a plain Stop-hook evaluation carries (loop-check.sh passes
@@ -4019,7 +4110,7 @@ def _stop_is_foreign(args, state_path):
     """True when this is a plain Stop evaluation from a session that does not
     own the running loop, decided WITHOUT the state lock.
 
-    Otherwise that Stop would queue on `_state_write_lock` behind the owner's
+    Otherwise that Stop would queue on `state_write_lock` behind the owner's
     in-flight evaluation — up to `DEFAULT_DEADLINE_CAP_S`, inside its own hook
     timeout — only to reach the ownership check in `_dispatch_locked` and
     allow the stop. The lock-free read is safe: `save_state` replaces the file
@@ -4043,7 +4134,7 @@ def _stop_is_foreign(args, state_path):
 
 def _dispatch_locked(args, state_path, cwd):
     """The body of `_dispatch` for a loop-state.json that exists on disk, run
-    entirely under `_state_write_lock(state_path)`. Split out purely so that
+    entirely under `state_write_lock(state_path)`. Split out purely so that
     lock spans the load, not just the eventual save — see the lock's own
     docstring."""
     try:

@@ -93,6 +93,10 @@ SESSION_QUESTION_PATTERNS = (
     # should learn from (screen 1) and which found documents it sends (screen 2).
     r"\bshould the brain learn from\?",
     r"\bwhich should go to the brain\?|^i found (?:the same )?\d+ (?:\w+ )?documents?\b",
+    # The question about a card the brain may hold twice, as
+    # `_tell_report.duplicate_question` words it: the answer is a follow-up
+    # report, never a decision of its own.
+    r"^is this the same thing as \".*\" \([^()]*, node \S+\), or a different thing\?$",
 )
 
 _PARENTHETICAL_RE = re.compile(r"\s*\(.*\)$")

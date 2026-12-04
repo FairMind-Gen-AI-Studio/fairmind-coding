@@ -35,6 +35,7 @@ from urllib.parse import quote, urlsplit
 __all__ = [
     "DIRECTORIES_MAX",
     "FILES_MAX",
+    "FOLLOW_UP_FIELDS",
     "FUNCTIONS_MAX",
     "ITEM_KEY_SLUG_MAX",
     "KEY_SLUG_MAX",
@@ -46,6 +47,8 @@ __all__ = [
     "TEXT_MAX",
     "TITLE_MAX",
     "clean_text",
+    "duplicate_question",
+    "duplicate_ref",
     "fit_files",
     "fit_functions",
     "fit_pair",
@@ -53,10 +56,12 @@ __all__ = [
     "fit_tagged",
     "fit_text",
     "fit_title",
+    "follow_up_report",
     "forge_blob_url",
     "git_document_report",
     "key_slug",
     "one_line",
+    "possible_duplicates",
     "tell_outcome",
 ]
 
@@ -105,6 +110,17 @@ _CONTENT_REASONS = frozenset({
 })
 _CONTENT_TEXT_FIELDS = frozenset({"title", "summary"})
 _DOCUMENT_ID_FIELD = re.compile(r"^(source|documents\[\d+\])\.document_id$")
+# What a candidate's `follow_up` may say. Closed on purpose: an entry that names
+# another field is dropped, never guessed at. Whatever it says, the only
+# follow-up built here is `same_as`.
+FOLLOW_UP_FIELDS = ("revises", "replaces", "same_as")
+_MAX_POSSIBLE_DUPLICATES = 5
+# The server refuses a report that names a node in two of these.
+_NODE_NAMING_FIELDS = ("retract",) + FOLLOW_UP_FIELDS
+# The options a person is offered about a candidate, in order: `(label, choice)`.
+# `_design_question` reads the question they come with as one about the session,
+# so neither answer hook records the person's pick as a design decision.
+_DUPLICATE_OPTIONS = (("The same thing", "same"), ("A different thing", "different"))
 _OWN_STATES = ("duplicate", "conflict", "retracted", "changed", "absent",
                "unreachable")
 
@@ -378,6 +394,81 @@ def _refusal_outcome(reason, field):
     return "mismatch"
 
 
+# ------------------------------------------------------ possible duplicates
+
+def possible_duplicates(reply):
+    """The candidates a `Brain_tell` answer names as possibly the same thing as
+    the card it just wrote: a list of `{node_id, title, state, follow_up}`,
+    empty when the answer has no `possible_duplicates` (an older server, a
+    lookup that failed, nothing to name) or holds nothing usable. An entry
+    without a node id, a title, or a `follow_up` from FOLLOW_UP_FIELDS is
+    dropped; at most five are kept, in the order given."""
+    entries = reply.get("possible_duplicates") if isinstance(reply, dict) else None
+    if not isinstance(entries, list):
+        return []
+    kept = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        node_id, follow_up = entry.get("node_id"), entry.get("follow_up")
+        title = one_line(entry.get("title"))
+        if not (isinstance(node_id, str) and node_id.strip()) or not title \
+                or follow_up not in FOLLOW_UP_FIELDS:
+            continue
+        state = entry.get("state")
+        kept.append({
+            "node_id": node_id.strip(),
+            "title": title,
+            "state": state if isinstance(state, str) else "",
+            "follow_up": follow_up,
+        })
+        if len(kept) == _MAX_POSSIBLE_DUPLICATES:
+            break
+    return kept
+
+
+def duplicate_ref(candidate):
+    """One candidate as a person or a log reads it: its title in quotes, then
+    its state and node id."""
+    state = candidate.get("state") or "state unknown"
+    return '"%s" (%s, node %s)' % (candidate["title"], state, candidate["node_id"])
+
+
+def duplicate_question(candidate):
+    """`{question, options}` to ask the person about one candidate, each option
+    `{label, choice}`: `same` (send the report `follow_up_report` builds) or
+    `different` (send nothing)."""
+    return {"question": "Is this the same thing as %s, or a different thing?"
+                        % duplicate_ref(candidate),
+            "options": [{"label": label, "choice": choice}
+                        for label, choice in _DUPLICATE_OPTIONS]}
+
+
+def follow_up_report(report, candidate):
+    """The report to send again once the person has said `candidate` is the
+    same thing as the card `report` just told: `same_as` naming the candidate,
+    and `decided_by: human` for every intent but a decision. There `decided_by`
+    says who took the decision, the brain compares it as part of the content,
+    and a changed value would be answered `conflict` instead of landing on the
+    card just told.
+
+    The report is copied, never changed. A report that already names a node in
+    `retract`, `revises`, `replaces` or `same_as` cannot take another: those
+    fields exclude each other, so ValueError."""
+    if not isinstance(report, dict):
+        raise ValueError("the report is required")
+    node_id, follow_up = candidate.get("node_id"), candidate.get("follow_up")
+    if not isinstance(node_id, str) or not node_id.strip() \
+            or follow_up not in FOLLOW_UP_FIELDS:
+        raise ValueError("the candidate names no node or no follow-up field")
+    if any(report.get(field) for field in _NODE_NAMING_FIELDS):
+        raise ValueError("the report already names a node")
+    sent = dict(report, same_as=node_id)
+    if report.get("intent") != "decision":
+        sent["decided_by"] = "human"
+    return sent
+
+
 # ------------------------------------------------------------ document report
 
 _VISIBILITIES = ("public", "private", "restricted")
@@ -440,3 +531,51 @@ def git_document_report(entry, *, mode="write"):
     report["title"] = title
     report["summary"] = summary
     return report
+
+
+# ------------------------------------------------------------------------ CLI
+
+def _parser():
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="_tell_report.py", allow_abbrev=False)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("duplicates", help="the candidates of a Brain_tell answer", allow_abbrev=False)
+    sub.add_parser("follow-up", help="the same_as report to send again", allow_abbrev=False)
+    return parser
+
+
+def _main(argv=None):
+    """`_tell_report.py duplicates` reads `{"possible_duplicates": [...]}` or a
+    whole Brain_tell answer (JSON on stdin) and prints its candidates as a JSON
+    list, each with the `question` and `options` of `duplicate_question`.
+    `_tell_report.py follow-up` reads `{"report", "candidate"}` (JSON on stdin)
+    and prints the report to send again once the person said it is the same
+    thing. Exit 0 answered, 2 a usage or input error (the message is on
+    stderr)."""
+    import json
+    import sys
+
+    try:
+        args = _parser().parse_args(argv)
+    except SystemExit as stop:
+        return stop.code if isinstance(stop.code, int) else 2
+    try:
+        data = json.loads(sys.stdin.read())
+        if args.command == "duplicates":
+            out = [dict(c, **duplicate_question(c)) for c in possible_duplicates(data)]
+        else:
+            if not isinstance(data, dict) or not isinstance(data.get("candidate"), dict):
+                raise ValueError("stdin takes {\"report\": {...}, \"candidate\": {...}}")
+            out = follow_up_report(data.get("report"), data["candidate"])
+    except ValueError as exc:
+        print("_tell_report: %s" % exc, file=sys.stderr)
+        return 2
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(_main())

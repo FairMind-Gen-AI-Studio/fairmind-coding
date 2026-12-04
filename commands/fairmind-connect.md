@@ -1,6 +1,6 @@
 ---
 description: Connect this checkout to its Fairmind project — verify the per-project MCP entry and the key, pre-flight the tenant, bind the repository to the one the platform ingested using its catalog identity where the installed client supports it, offer the git pre-push check that keeps working artifacts out of a public repository, and offer to import the repository's recent pull requests so the first brain answer about its busiest file comes in the same session
-allowed-tools: Bash(python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/fairmind_connect.py:*), Bash(python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/artifact_cards.py:*), Bash(python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/pr_collect.py:*), Bash(python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/reference_card.py:*), Bash(gh auth status), Edit(.fairmind/brain-import/**), Read, AskUserQuestion, Skill(fairmind-coding:brain-import-pull-requests), mcp__Fairmind__General_list_projects, mcp__Fairmind__Brain_ask, mcp__Fairmind__Brain_import_pull_request
+allowed-tools: Bash(python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/fairmind_connect.py:*), Bash(python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/artifact_cards.py:*), Bash(python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/pr_collect.py:*), Bash(python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/reference_card.py:*), Bash(gh auth status), Bash(az account show), Bash(az extension show --name azure-devops), Edit(.fairmind/brain-import/**), Read, AskUserQuestion, Skill(fairmind-coding:brain-import-pull-requests), mcp__Fairmind__General_list_projects, mcp__Fairmind__Brain_ask, mcp__Fairmind__Brain_import_pull_request
 ---
 
 # /fairmind-connect
@@ -110,21 +110,30 @@ Offer it only when all of these hold, and otherwise skip it without a word:
    already held them, and a second run only spends its free checks.
 2. `mcp__Fairmind__Brain_import_pull_request` and `mcp__Fairmind__Brain_ask` are
    in the tool list, by name.
-3. The origin is on GitHub:
+3. The origin is on GitHub or Azure DevOps:
 
    ```bash
    python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/pr_collect.py remote
    ```
 
-   exits 0. Then `gh auth status` must succeed; when it does not, say once that
-   `gh auth login` lets `/fairmind-connect` import the pull requests, and stop.
+   exits 0. Then, for a GitHub origin, `gh auth status` must succeed; when it
+   does not, say once that `gh auth login` lets `/fairmind-connect` import the
+   pull requests, and stop. For an Azure DevOps origin (a `repository` of three
+   parts, `ORGANIZATION/PROJECT/REPOSITORY`), `az account show` and
+   `az extension show --name azure-devops` must succeed; when either does not,
+   say once that the Azure CLI with `az extension add --name azure-devops`,
+   `az login` and `az devops configure --defaults organization=https://dev.azure.com/<organization>`
+   lets `/fairmind-connect` import the pull requests — and that this is the
+   recommended, most secure way in: no PAT is stored, and it reuses the
+   person's Entra ID sign-in — and stop.
 
 Then:
 
 1. Ask with `AskUserQuestion`, one question: import the 50 merged and closed
    pull requests of `<repository>` updated most recently into the brain, so that a question
    about a file is answered with the reasons written in its reviews? Say that
-   they are read from GitHub with the person's own `gh` login, that nothing is
+   they are read from GitHub with the person's own `gh` login (on Azure DevOps,
+   with their own `az` login), that nothing is
    sent before a second question showing exactly what leaves, and that each
    pull request sent spends one unit of the daily brain write budget. Options:
    import, not now. On not now, say that `/fairmind-connect` offers it again,

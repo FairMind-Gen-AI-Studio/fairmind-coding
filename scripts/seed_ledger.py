@@ -25,7 +25,7 @@ cores the commands below call too: `offered`, `record_row`, `verify_row`,
                           (--received HEX | --code CODE [--received HEX|null])
     seed_ledger.py summary --plan F --stage estimate|send|done [--ledger L]
                           [--collected F ...] [--note CODE ...] [--extra F ...]
-                          [--report F]
+                          [--report F] [--studio-tour-url URL]
 
 The ledger (default `.fairmind/brain-seed/ledger.json`, schema
 `brain-seed-ledger/2`) is keyed by project and then by item,
@@ -255,7 +255,12 @@ observations the session made, kept in the report. Each `--extra` (any number)
 is a JSON file another script wrote (`ticket_refs.py freeze` and
 `ticket_links.py merge` with `--summary-out`); the report keeps it, unchanged,
 under `extras` as `{file, summary}`. One that cannot be read as JSON is listed
-in `problems` and the others are kept.
+in `problems` and the others are kept. `--studio-tour-url` is Studio's guided
+Brain tour link for this checkout, resolved outside this script (by
+`studio_tour_url.py`, which reads `~/.claude.json` so this one never has to);
+on the `done` stage, when it is given AND this run stored something, the text
+says where to see it and the report keeps it under `studio_tour_url` — null
+otherwise, never a guess.
 
 Exit codes: 0 ok (for `verify`, the digests match); 1 `verify` only, the
 brain received a payload different from the file (act on `next`, not on
@@ -281,9 +286,9 @@ from _plugin_policy import _atomic_write_json
 from link_normalize import document_slug
 from login_key import notion_id, source_of
 from _pull_request_url import pull_request_key
-from pr_collect import (ReportUnreadable, parse_github_remote,
-                        read_collection_report, repeated_repository,
-                        skipped_report)
+from pr_collect import (ReportUnreadable, is_azure, parse_azure_remote,
+                        parse_github_remote, read_collection_report,
+                        repeated_repository, skipped_report)
 from ticket_refs import RefsRefused, read_pr_refs, tickets_of
 
 LEDGER_SCHEMA = "brain-seed-ledger/2"
@@ -658,18 +663,20 @@ def _rows(args, entries, bindings=None, skipped=None):
             continue
         bound = _binding(args, bindings, report.get("repository"),
                          "a collection report")
+        source = ("azure_devops" if is_azure(report.get("repository") or "")
+                  else "github")
         for pull in report.get("pull_requests") or []:
             version = _version(pull, "a pull request in the collection report")
             if not pull.get("card"):
                 raise Unreadable("a pull request in the collection report has "
                                  "no card")
-            check = {"pull_request": {"source": "github", "id": pull["id"],
+            check = {"pull_request": {"source": source, "id": pull["id"],
                                       "source_version": version}}
             items = _tracker_items(refs, pull, report.get("repository")
                                    or pull.get("repository"))
             if items is not None:
                 check["pull_request"]["tracker_items"] = items
-            row = _card_row("pull_request", "github", pull["id"],
+            row = _card_row("pull_request", source, pull["id"],
                             pull.get("title"), version, pull["card"], check)
             row.update(number=pull.get("number"), url=pull.get("url"), **bound)
             rows.append(row)
@@ -1156,16 +1163,18 @@ def _this_run(entries, run):
 
 
 def _denied_names(document, entries):
-    """The repositories the brain refused in this run as `owner/name`, taken
-    from the remote of the plan's rows that carry the refused id. A binding
-    with no remote (`--repository` alone) is this folder's own."""
+    """The repositories the brain refused in this run as `owner/name` or
+    `ORGANIZATION/PROJECT/REPOSITORY`, taken from the remote of the plan's
+    rows that carry the refused id. A binding with no remote (`--repository`
+    alone) is this folder's own."""
     remotes = {}
     for row in document["rows"]:
         for bound in _candidates(row):
             if bound.get("repository") and bound.get("git_remote"):
                 remotes.setdefault(bound["repository"], bound["git_remote"])
-    return [(parse_github_remote(remotes[r]) or remotes[r]) if r in remotes
-            else UNNAMED_REPOSITORY for r in sorted(_denied(document, entries))]
+    return [(parse_github_remote(remotes[r]) or parse_azure_remote(remotes[r])
+             or remotes[r]) if r in remotes else UNNAMED_REPOSITORY
+            for r in sorted(_denied(document, entries))]
 
 
 def _key_may_be_foreign(document, entries):
@@ -1720,6 +1729,17 @@ def summary(args):
     if proposed:
         lines.append("%s for your confirmation in Studio's Review Queue." % (
             _counted(proposed, "document") + (" waits" if proposed == 1 else " wait")))
+    # The Studio guided tour link, resolved OUTSIDE this script (it needs this
+    # checkout's `~/.claude.json` and git remote, neither of which this script
+    # otherwise reads) and handed in already-formed by the caller. Shown only
+    # once this run actually stored something — a repeat of a run that wrote
+    # nothing has nothing new for the tour to show — and only when a link was
+    # resolved at all: an unconnected checkout, or one on a host this plugin
+    # does not recognize, gets no line and no guess at one.
+    studio_tour_url = (args.studio_tour_url or "").strip() or None
+    wrote_to_brain = bool(groups["stored"])
+    if wrote_to_brain and studio_tour_url:
+        lines.append("See what the brain learned: %s" % studio_tour_url)
     shown = [NOTES[code] for code in SHOWN_NOTES if code in (args.note or [])]
     lines += shown
     # This run's problems come before what earlier runs left held.
@@ -1736,7 +1756,7 @@ def summary(args):
             _counted(unsent, "item") + (" was" if unsent == 1 else " were"),
             "it goes" if unsent == 1 else "they go"))
     if not_collected:
-        lines.append("%s couldn't be read from GitHub. %s tried again next run." % (
+        lines.append("%s couldn't be read. %s tried again next run." % (
             _counted(len(not_collected), "pull request"),
             "It is" if len(not_collected) == 1 else "They are"))
     try:
@@ -1750,7 +1770,8 @@ def summary(args):
             "notes": [{"code": code, "text": NOTES[code]}
                       for code in args.note or []],
             "not_collected": not_collected, "extras": extras,
-            "problems": problems})
+            "problems": problems,
+            "studio_tour_url": studio_tour_url if wrote_to_brain else None})
     except WriteFailed:
         report = None
     # A clean run ends with the summary alone; anything else offers the
@@ -1810,6 +1831,7 @@ def _parser():
     six.add_argument("--note", action="append", choices=sorted(NOTES))
     six.add_argument("--extra", action="append")
     six.add_argument("--report")
+    six.add_argument("--studio-tour-url")
     return parser
 
 

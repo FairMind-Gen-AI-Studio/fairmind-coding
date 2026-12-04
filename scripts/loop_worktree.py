@@ -35,8 +35,12 @@ CLI contract (pinned — `tests/test_worktree.py` is written against this shape)
 
     On success, if --state is given, `worktree.path` (the real, on-disk
     worktree path) and `worktree.branch` (== `loop/<ref>`) are recorded into
-    that JSON file, preserving every other field already there. The worktree
-    path is printed to stdout.
+    that JSON file, preserving every other field already there. The write
+    takes the engine's state lock (`run_gate_checks.state_write_lock`), so it
+    waits for an evaluation in flight instead of being overwritten by it; if
+    the lock never frees, or the file was changed by a writer that did not take
+    it while this ran, nothing is written and the exit is 6. The worktree path
+    is printed to stdout.
 
   --cleanup --task-ref <ref> [--cwd <repo-root>]
     Removes the worktree registered for `loop/<ref>` (`git worktree remove
@@ -51,7 +55,6 @@ including before the first byte of --state is ever touched.
 """
 
 import argparse
-import json
 import os
 import re
 import subprocess
@@ -141,21 +144,29 @@ def branch_exists(repo_root, branch):
 
 
 def write_state(state_path, worktree_path, branch):
-    """Load -> set `state["worktree"]` -> dump, preserving every other field
-    already in the file. Only ever called after the worktree side effect has
-    already succeeded, so a --state read/write failure here never masks a
-    partially-applied worktree; it does mean the caller should treat a
-    non-zero exit from this function as needing investigation, not retry."""
-    state = {}
-    if os.path.isfile(state_path):
-        with open(state_path, encoding="utf-8") as fh:
-            state = json.load(fh)
-    state["worktree"] = {"path": worktree_path, "branch": branch}
-    tmp_path = state_path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, indent=2)
-        fh.write("\n")
-    os.replace(tmp_path, state_path)
+    """Load -> set `state["worktree"]` -> save, preserving every other field
+    already in the file, under the engine's state lock and through its atomic
+    writer so a concurrent evaluation or verb is neither overwritten by this
+    write nor overwrites it. Only ever called after the worktree side effect
+    has already succeeded, so a --state read/write failure here never masks a
+    partially-applied worktree; it does mean the caller should treat a False
+    return (the reason is on stderr) as needing investigation. Returns True
+    when the state was written."""
+    # Imported here, not at module level: `--cleanup` never touches the state
+    # and should not depend on the engine importing.
+    import run_gate_checks as roc
+
+    with roc.state_write_lock(state_path) as proceed:
+        if not proceed:
+            return False  # the lock helper has said why; nothing was read or written
+        try:
+            state = roc.load_state(state_path) if os.path.isfile(state_path) else {}
+            state["worktree"] = {"path": worktree_path, "branch": branch}
+            roc.save_state(state_path, state)
+        except roc.StateChangedOnDisk:
+            roc.report_state_changed_on_disk(state_path)
+            return False
+    return True
 
 
 def do_create(args):
@@ -213,8 +224,11 @@ def do_create(args):
             return 4
         final_path = created["path"]
 
-    if args.state:
-        write_state(args.state, final_path, branch)
+    if args.state and not write_state(args.state, final_path, branch):
+        print(f"loop_worktree: the worktree exists at {final_path!r} but {args.state!r} "
+              "does not record it; re-run --create (it is idempotent) once the state "
+              "is writable", file=sys.stderr)
+        return 6
 
     print(final_path)
     return 0

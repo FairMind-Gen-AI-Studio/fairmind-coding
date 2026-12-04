@@ -56,7 +56,7 @@ Loads the **`task-compilation`** skill (the judgment half) and, at the arm hando
      --task-ref <ref> --state "${FAIRMIND_BASE}/loop-state.json" \
      --contracts-dir .fairmind/contracts
    ```
-   This writes `loop-state.json` (`status: "specified"`) + the reusable `.fairmind/contracts/<ref>.json` contract copy + a persisted `.fairmind/contracts/<ref>.gap.json` gap report, and runs admission on every emitted check — quarantining any weak descriptor before the loop ever arms. `--emit` exits 0 on mechanical success regardless of admission verdicts; a partial quarantine is a normal outcome, surfaced in the next step, not a failure of this command.
+   This writes `loop-state.json` (`status: "specified"`) + the reusable `.fairmind/contracts/<ref>.json` contract copy + a persisted `.fairmind/contracts/<ref>.gap.json` gap report, and runs admission on every emitted check — quarantining any weak descriptor before the loop ever arms. **Expect every `exit_code` / `stdout_regex` check to come out quarantined at `red_first` right here**: no test exists yet, and an exit code alone cannot say which assertion failed, so admission requires the check's author to declare `admission.red_marker` (a literal string the failing assertion prints). That is the honest outcome, not a failure — the checker (`qa-engineer`) authors the test, declares the marker on the descriptor and re-admits it (`admit_check.py --id <id>`), which is what `/fairmind-loop` Phase 0b does next. `--emit` prints a one-line pointer to that effect on stderr. `--emit` exits 0 on mechanical success regardless of admission verdicts; a partial quarantine is a normal outcome, surfaced in the next step, not a failure of this command.
 
    `${FAIRMIND_BASE}` needs a bootstrapped workspace to resolve into — if `.fairmind/active-context.json` doesn't exist yet, dispatch the **Technical Lead / Architect** (`Task`) to bootstrap it first, the same repoint step `/fairmind-loop` Phase 0 runs as its own first mutation.
 
@@ -72,7 +72,7 @@ Loads the **`task-compilation`** skill (the judgment half) and, at the arm hando
    ```bash
    python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/run_gate_checks.py --validate-contract
    ```
-   **This will very likely fail right after `--emit`, and that is expected** — a freshly-compiled contract's checks have only cleared `admit_check.py`'s own admission pass, not the RED-first checker-side authoring `/fairmind-loop` Phase 0 still runs on the checker side. Do not promise a contract that just came out of `--emit` arms immediately; report what `--validate-contract` actually says and point the user at `/fairmind-loop` to finish the job.
+   **This will very likely fail right after `--emit`, and that is expected** — a freshly-compiled contract's `exit_code` / `stdout_regex` checks are typically still quarantined at `red_first` (no test, no `admission.red_marker` yet) and the rest have only cleared `admit_check.py`'s own admission pass, not the RED-first checker-side authoring `/fairmind-loop` Phase 0 still runs on the checker side. Do not promise a contract that just came out of `--emit` arms immediately; report what `--validate-contract` actually says and point the user at `/fairmind-loop` to finish the job.
 
 ## Guarantee
 

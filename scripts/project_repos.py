@@ -18,8 +18,10 @@ output: the same project gives the same file from any checkout.
 source_visibility}`.
 
   * `url` is canonical: `https`, lowercase host, no `.git`, no trailing `/`, no
-    `user:token@`; listings of one non-GitHub repository over `http` and `https`
-    are one row. `git_remote` and `repo` (`owner/name`) are set for GitHub.
+    `user:token@`; listings of one non-GitHub, non-Azure DevOps repository
+    over `http` and `https` are one row. `git_remote` and `repo` are set for
+    GitHub (`owner/name`) and for Azure DevOps (`ORGANIZATION/PROJECT/REPOSITORY`,
+    from a `dev.azure.com` URL, the older `*.visualstudio.com` host, or ssh).
   * `repository` is what the brain's doors receive: the catalog id when the
     repository has one, its name when it has several (the server then resolves
     the name and prefers the default branch). A staged card is bound to this
@@ -27,21 +29,29 @@ source_visibility}`.
   * A repository with several rows binds by name unless its name is shared
     with another repository of the project, or its rows carry different names
     (then it is `unreadable`).
-  * `status` is `ok`, `not_github` (the URL is on another host, or is a
-    github.com URL that is not a repository URL) or `unreadable` (no id or
+  * `status` is `ok` (a github.com or an Azure DevOps repository), `not_github`
+    (the URL is on another host, or looks like a github.com or Azure DevOps
+    URL that is not a repository URL) or `unreadable` (no id or
     url in the listing, an id that is not 24 lowercase hex characters, a name
     that two repositories of the project share and this one needs to be bound
-    by, or, unless `--no-access-check`, a `gh repo view` that
-    failed; `detail` says why).
-  * `source_visibility` comes from that same `gh repo view`: `public`,
-    `private`, or `restricted` for `internal`; any other value is null, never
-    guessed. It is null without the check, and on a row that did not pass it.
+    by, or, unless `--no-access-check`, a `gh repo view` or `az devops invoke`
+    that failed; `detail` says why).
+  * `source_visibility` comes from that same `gh repo view` or, on Azure
+    DevOps, the project's own visibility read with `az devops invoke`:
+    `public`, `private`, or `restricted` for `internal`; any other value is
+    null, never guessed. It is null without the check, and on a row that did
+    not pass it.
 
-Each `ok` row costs one `gh repo view`; `gh` missing exits 127 before any row is
-checked. stdout is one JSON document: `{out, repositories, ok, skipped}`.
+Each `ok` row costs one `gh repo view` (GitHub) or two read-only
+`az devops invoke` calls (Azure DevOps: the repository, then its project's
+visibility); `gh` missing exits 127 before any GitHub row is checked, and the
+Azure CLI (`az`) or its `azure-devops` extension missing exits 127 the same
+way before any Azure DevOps row is checked. stdout is one JSON document:
+`{out, repositories, ok, skipped}`.
 
 Exit codes: 0 ok; 2 usage; 3 an answer that cannot be read or holds no entry;
-5 the output cannot be written; 127 `gh` not on PATH. stdlib only.
+5 the output cannot be written; 127 `gh` not on PATH, or (an Azure DevOps row)
+`az` or its `azure-devops` extension missing. stdlib only.
 """
 from __future__ import annotations
 
@@ -53,13 +63,15 @@ import re
 import shutil
 import subprocess
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from _binding import is_object_id
 from _fm_ignore import makedirs_ignored
 from _plugin_policy import _atomic_write_json
 from audit_run_meta import normalize_git_remote
-from pr_collect import parse_github_remote, public_remote, visibility_of
+from pr_collect import (AzError, AzMissing, az_invoke, is_azure,
+                        parse_azure_remote, parse_github_remote,
+                        public_remote, visibility_of)
 
 EXIT_USAGE, EXIT_UNREADABLE, EXIT_WRITE, EXIT_NO_GH = 2, 3, 5, 127
 
@@ -111,22 +123,40 @@ def parse_answer(text):
 
 
 _GITHUB_HOSTS = ("github.com", "www.github.com")
+_AZURE_HOST = "dev.azure.com"
+_AZURE_HOST_SUFFIX = ".visualstudio.com"
 
 
 def canonical_url(url):
-    """(canonical url, 'owner/name' or None, looks_like_github); https, lowercase
-    host, no credentials, no `.git`, no trailing slash. An scp-form remote
-    (`git@github.com:acme/a.git`) is read like the https one."""
-    clean = public_remote(url)
+    """(canonical url, 'owner/name' or 'ORGANIZATION/PROJECT/REPOSITORY' or
+    None, kind); https, lowercase host, no credentials, no `.git`, no
+    trailing slash. An scp-form remote (`git@github.com:acme/a.git`) and an
+    Azure DevOps ssh remote are read like their https form. `kind` is
+    `"github"` or `"azure_devops"` when `repo` is set; otherwise
+    `"github_like"` or `"azure_like"` when the host is recognized but the
+    path is not a repository URL, else `None`."""
+    raw = public_remote(url)
+    azure = parse_azure_remote(raw)
+    if azure is not None:
+        org, project, name = azure.split("/")
+        canon = "https://%s/%s/%s/_git/%s" % (
+            _AZURE_HOST, quote(org, safe=""), quote(project, safe=""),
+            quote(name, safe=""))
+        return canon, azure, "azure_devops"
+    clean = raw
     try:
-        clean = normalize_git_remote(clean) or clean
+        clean = normalize_git_remote(raw) or raw
         host = urlsplit(clean).netloc
     except ValueError:
-        return clean.rstrip("/"), None, False
+        return clean.rstrip("/"), None, None
     repo = parse_github_remote(clean)
     if repo is not None:
-        return "https://github.com/%s" % repo, repo, True
-    return clean, None, host in _GITHUB_HOSTS
+        return "https://github.com/%s" % repo, repo, "github"
+    if host in _GITHUB_HOSTS:
+        return clean, None, "github_like"
+    if host == _AZURE_HOST or host.endswith(_AZURE_HOST_SUFFIX):
+        return clean, None, "azure_like"
+    return clean, None, None
 
 
 def _row(name, status, detail=None, **fields):
@@ -154,11 +184,11 @@ def rows_of(entries):
         if not entry["url"]:
             slots.append(_row(entry["name"], "unreadable", NO_LISTING))
             continue
-        url, repo, github_like = canonical_url(entry["url"])
+        url, repo, kind = canonical_url(entry["url"])
         key = url.lower()
         if key not in groups:
             groups[key] = {"name": entry["name"], "url": url, "repo": repo,
-                           "github_like": github_like, "entries": []}
+                           "kind": kind, "entries": []}
             slots.append(groups[key])
         groups[key]["entries"].append(entry)
     built = [_group_row(slot) if "entries" in slot else (slot, False)
@@ -189,8 +219,10 @@ def _group_row(group):
     else:
         detail = ("%d catalog id(s) in the listing are unreadable" % invalid
                   if invalid and status == "ok" else None)
-    if status == "not_github" and group["github_like"]:
+    if status == "not_github" and group["kind"] == "github_like":
         detail = "not a github.com repository URL"
+    elif status == "not_github" and group["kind"] == "azure_like":
+        detail = "not an Azure DevOps repository URL"
     names = list(dict.fromkeys(item["name"] for item in group["entries"]))
     if rows_in_group > 1 and len(names) > 1:
         return _row(group["name"], "unreadable", (
@@ -205,19 +237,49 @@ def check_access(rows):
     for row in rows:
         if row["status"] != "ok":
             continue
-        code, out, err = run_gh(["repo", "view", row["repo"], "--json",
-                                 "nameWithOwner,visibility"])
-        if code != 0:
-            lines = [l.strip() for l in (err or out).splitlines() if l.strip()]
-            row["status"] = "unreadable"
-            row["detail"] = lines[0] if lines else "gh repo view exited %d" % code
-            continue
-        try:
-            body = json.loads(out)
-        except ValueError:
-            body = None
-        row["source_visibility"] = visibility_of(
-            body.get("visibility") if isinstance(body, dict) else None)
+        if is_azure(row["repo"]):
+            _check_azure_access(row)
+        else:
+            _check_github_access(row)
+
+
+def _check_github_access(row):
+    code, out, err = run_gh(["repo", "view", row["repo"], "--json",
+                             "nameWithOwner,visibility"])
+    if code != 0:
+        lines = [l.strip() for l in (err or out).splitlines() if l.strip()]
+        row["status"] = "unreadable"
+        row["detail"] = lines[0] if lines else "gh repo view exited %d" % code
+        return
+    try:
+        body = json.loads(out)
+    except ValueError:
+        body = None
+    row["source_visibility"] = visibility_of(
+        body.get("visibility") if isinstance(body, dict) else None)
+
+
+def _check_azure_access(row):
+    """The Azure DevOps equivalent of `_check_github_access`: a read-only
+    `az devops invoke` on the repository itself (existence and access), then
+    one on its project for the visibility `gh repo view` gives in one call.
+    `az` or its `azure-devops` extension missing (`AzMissing`) is not caught
+    here: like `gh` missing, it stops the whole run before any other row is
+    checked."""
+    org, project, name = row["repo"].split("/")
+    org_url = "https://%s/%s" % (_AZURE_HOST, org)
+    try:
+        az_invoke(org_url, "git", "repositories",
+                 {"project": project, "repositoryId": name})
+        info = az_invoke(org_url, "core", "projects", {"projectId": project})
+    except AzMissing:
+        raise
+    except AzError as err:
+        lines = [l.strip() for l in str(err).splitlines() if l.strip()]
+        row["status"] = "unreadable"
+        row["detail"] = lines[0] if lines else "az devops invoke failed"
+        return
+    row["source_visibility"] = visibility_of(info.get("visibility"))
 
 
 def _write_json(path, document):
@@ -271,7 +333,7 @@ def main(argv=None):
         return stop.code if isinstance(stop.code, int) else EXIT_USAGE
     try:
         document = build(args)
-    except GhMissing as err:
+    except (GhMissing, AzMissing) as err:
         print("project_repos: %s" % err, file=sys.stderr)
         return EXIT_NO_GH
     except Unreadable as err:

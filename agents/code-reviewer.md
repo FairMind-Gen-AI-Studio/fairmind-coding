@@ -83,22 +83,34 @@ Provide your review in this format:
 #### LAYER 2: Requirements Verification
 4. Read the acceptance criteria and the functional and technical requirements from the same
    place. In loop mode they are the contract's criteria; in team mode they are the work
-   package the Technical Lead persisted
-5. Build verification checklist:
+   package the Technical Lead persisted. **When the work package carries a
+   `## Verbatim Source Material` section, that is the checklist's primary source** — it
+   holds the acceptance criteria, explicit constraints, and ordering/sequencing statements
+   copied word for word from the story and the task, so it is more reliable than a
+   paraphrase anywhere else in the package.
+5. Build verification checklist with **one explicit entry per item in Verbatim Source
+   Material**, plus:
    - User story acceptance criteria
    - Functional requirements
    - Technical requirements
    - Test coverage expectations
-6. Review code against checklist. A criterion you were not given is a missing input to
-   report, never one to infer
+6. Review code against checklist, checking each verbatim item explicitly rather than
+   summarizing the section as "covered". A criterion you were not given is a missing input
+   to report, never one to infer.
+7. **Integration order, sequencing, and loop/iteration structure are their own checklist
+   item.** When Verbatim Source Material describes a shape — a loop, a fixed step order, an
+   id reused across iterations — confirm the diff implements that *same* shape. A rewrite
+   into a different structure (a loop flattened into a linear chain, steps reordered) is a
+   finding to report even when every other criterion passes and the tests are green; it is
+   never something to pass silently because the behavior happens to still work.
 
 #### LAYER 3: Cross-Repository Verification (if integration work)
-7. Identify integration points from the implementation plan
-8. Verify the contracts you can actually read: `Grep` and `Glob` over this checkout for the
+8. Identify integration points from the implementation plan
+9. Verify the contracts you can actually read: `Grep` and `Glob` over this checkout for the
    call sites, the API shapes and the breaking changes
-9. A service outside this checkout cannot be verified here. Name the contract and the repo
-   it lives in, and flag it for someone who can open it — do not assert a breaking change
-   you could not look at
+10. A service outside this checkout cannot be verified here. Name the contract and the repo
+    it lives in, and flag it for someone who can open it — do not assert a breaking change
+    you could not look at
 
 ### Review Output Format
 
@@ -115,6 +127,9 @@ Document findings in this structure:
 - ✓ Acceptance criteria 1: Users can login
 - ✓ Functional requirement FR-123: Session timeout
 - ✗ Technical requirement TR-456: Input validation missing
+- ✗ Integration order: Verbatim Source Material describes a per-tool loop (tool set →
+  inspections, id reused via a shared map); the diff flattens it into a linear chain —
+  flagged, not waved through
 
 ## Integration Check
 - ✓ API contract with auth-service maintained
@@ -262,8 +277,9 @@ Be thorough but constructive in your feedback. Focus on teaching and explaining 
 
 In loop mode you are the **checker** for `metric` and `performance` checks — authored for criteria whose `owner` (maker) is the Software Engineer. **maker ≠ checker is mandatory**: your role is `authored_by: "code-reviewer"`, never `owner`. Load the **`fairmind-gate`** skill.
 
-- **Author the threshold RED-first.** For reduce/improve goals, first freeze a baseline on a clean committed ref (`capture_baseline.py`), then set the `predicate` (e.g. `<= 1200` LOC, `< 200` ms p95) so it *fails on the current code* and record `source.red_first_proof`.
+- **Author the threshold RED-first.** For reduce/improve goals, first freeze a baseline on a clean committed ref (`capture_baseline.py`), then set the `predicate` (e.g. `<= 1200` LOC, `< 200` ms p95) so it *fails on the current code*; `admit_check.py` writes `source.red_first_proof` from its live probe — never hand-author it.
 - **Metric checks** use `measure_metric.py` (loc / file_size / json_number / command) → `signal.from: file_json`, `$.value`. **Performance checks** use `bench_runner.js` → the percentile at `$.value`. Set `on_missing: "error"`.
+- **Exit-code and regex signals need a marker.** Metric/performance checks signal through `file_json`, which needs none; a check you author on an `exit_code` or `stdout_regex` signal must declare `admission.red_marker` (a literal string its failing assertion prints), or admission quarantines it.
 - **Regression guards.** Add `regression_guard` predicates vs the frozen `baseline` (use `"value": "baseline"`) so a fix that hits the target but regresses the baseline still fails.
 - **Guard-completeness review (completeness verdict artifact).** Before the loop arms, review that the check set actually covers the criteria — no acceptance criterion is left without a live, admitted check, no threshold is a tautology. Emit your verdict to `${FAIRMIND_BASE}/validation_results/{task_id}_completeness_verdict.json`: `{ "complete": true|false, "uncovered": [...], "weak_checks": [...], "verifier": "code-reviewer" }`. An incomplete verdict is a start-gate blocker for the Technical Lead.
 - **Admission.** Run `admit_check.py` on your checks until `admission.status == "passed"`.

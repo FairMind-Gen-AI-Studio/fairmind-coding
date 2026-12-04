@@ -50,11 +50,19 @@ It verifies the MCP entry and the key and binds the checkout to the project in
 `.fairmind/active-context.json`. `brain-seed` stops without that binding and tells you to
 run this. The binding is per machine: each teammate runs it in their own clone.
 
-### 6. Optional: sign in to GitHub
+### 6. Optional: sign in to GitHub or Azure DevOps
 
-Pull requests and repository files need the GitHub command line signed in
-(`gh auth login`). Without it they are skipped and the skill says so; documents and tasks
-still go ahead. It reads with your own credential, read-only, and posts nothing back.
+Pull requests and repository files of a GitHub repository need the GitHub command line
+signed in (`gh auth login`). Without it they are skipped and the skill says so; documents
+and tasks still go ahead. It reads with your own credential, read-only, and posts nothing
+back.
+
+For an Azure DevOps repository, install the Azure CLI, add its extension with
+`az extension add --name azure-devops`, sign in with `az login`, then set the default
+organization with `az devops configure --defaults organization=https://dev.azure.com/<organization>`.
+This is needed only when the project has an Azure DevOps repository, and it is the
+recommended, most secure way in: no PAT is stored, and it reuses your Entra ID sign-in.
+Without it, that repository's pull requests and files are skipped the same way.
 
 ### 7. Optional: set a ClickUp token
 
@@ -197,6 +205,7 @@ daily budget and resumes where it stopped.
 | "Your FairMind server doesn't offer brain imports yet" | Ask FairMind for the release that includes them. |
 | "Tasks will be skipped" / "Pull requests will be skipped" | The server predates that endpoint; ask FairMind for the release. |
 | "Pull requests and repository files will be skipped: the GitHub command line isn't signed in" | Run `gh auth login` and ask again. |
+| "Pull requests and repository files will be skipped: the Azure CLI isn't signed in" | Run `az extension add --name azure-devops`, then `az login`, and ask again. |
 | "This project has no repositories associated" | Associate them in Studio and ask again. |
 | The run stops with a throttle | The daily budget (or the setup mode) is spent. Run again once it renews, or ask FairMind to enable setup mode; it resumes. |
 | The run stops with an unset quota | The tenant has no write budget. Ask FairMind to set one, then run again. |

@@ -131,8 +131,11 @@ options; every option has a description. Leave out a question, or an option, who
    and who may open it as `source.system` and `source.visibility`, and its check is made at
    send time (Phase 5).
 5. **The project's repositories.** They come from the project, not from this checkout. Pull
-   requests and repository files need `gh auth status` to succeed; otherwise say so and skip both,
-   and go on to step 6. Ask the project for its repositories (a tool that is absent or a call that
+   requests and repository files of a GitHub repository need `gh auth status` to succeed; of an
+   Azure DevOps repository, `az account show` and `az extension show --name azure-devops` to
+   succeed (add the extension with `az extension add --name azure-devops`, then `az login` — the
+   recommended, most secure way in, since it stores no PAT and reuses the person's Entra ID
+   sign-in). Ask the project for its repositories (a tool that is absent or a call that
    fails skips both too), first delete `<work>/repositories-answer.md` and `<work>/repositories.json`,
    so that a failed listing never leaves last run's rows to bind a page, then save the answer
    **verbatim** (the text exactly as it came, nothing added, dropped or reordered) to
@@ -147,9 +150,13 @@ options; every option has a description. Leave out a question, or an option, who
    ```
 
    `<work>/repositories.json` holds one row per repository of the project, with its `repo`
-   (`owner/name`), `repository`, `git_remote` and a `status`: `ok`, `not_github` or `unreadable`.
-   Only `ok` rows are seeded. `<repo>` below is a row's `repo`. The summary the script prints lists the others in `skipped`, each with
-   its reason. Exit 127 means `gh` is missing: skip pull requests and repository files. Exit 3 with the
+   (`owner/name` for GitHub, `ORGANIZATION/PROJECT/REPOSITORY` for Azure DevOps), `repository`,
+   `git_remote` and a `status`: `ok`, `not_github` or `unreadable`. Only `ok` rows are seeded — a
+   GitHub repository checked with `gh`, an Azure DevOps one with `az`, both seeded through the
+   same pipeline from here on. `<repo>` below is a row's `repo`. The summary the script prints
+   lists the others in `skipped`, each with its reason. Exit 127 means `gh` is missing (a GitHub
+   row needed it) or the Azure CLI or its `azure-devops` extension is missing (an Azure DevOps row
+   needed it): skip pull requests and repository files. Exit 3 with the
    message "the answer lists no repository" (or an answer that is the server's "No repositories
    found" sentence) means the project has none. With no `ok` row, pull requests and repository files are skipped. The remote of every row comes from this
    file, already without any credential: the checkout's own remote is never read or sent.
@@ -211,15 +218,18 @@ line, in the person's language, that says what to do:
   Then ask again." (stop)
 - `gh` failing: "Pull requests and repository files will be skipped: the GitHub command line isn't
   signed in or isn't installed. Run gh auth login and ask again to include them."
+- `az` or its `azure-devops` extension failing: "Pull requests and repository files will be
+  skipped: the Azure CLI isn't signed in, isn't installed, or lacks the azure-devops extension.
+  Run az extension add --name azure-devops, then az login, and ask again to include them."
 - the project has no repositories: "This project has no repositories associated in FairMind Studio
   yet, so pull requests and repository files will be skipped. Associate one there and ask again."
 - the project's repositories cannot be listed: "Pull requests and repository files will be skipped:
   your FairMind server doesn't list this project's repositories."
 - no `ok` row: "Pull requests and repository files will be skipped: none of this project's
-  repositories can be read on GitHub."
+  repositories can be read on GitHub or Azure DevOps."
 - `skipped` not empty: one plain line naming each repository left out and why, for example "Left
-  out: <name> (not on GitHub), <name> (GitHub can't be reached with your login)." Pull requests and
-  files still go ahead for the others.
+  out: <name> (not on GitHub or Azure DevOps), <name> (GitHub can't be reached with your login)."
+  Pull requests and files still go ahead for the others.
 - pull request door absent, or every probe says the server predates cards: "Pull requests will be skipped: your FairMind server doesn't accept them yet."
 - the brain refused a repository's probe ("Access denied" not naming the write scope): "Left out: <name> (the brain refused it
   for this account or key). Ask a project admin to check the access to it." Say it once, naming
@@ -464,9 +474,13 @@ estimate below reads, and the plan that is sent from never does). Pull requests 
 every selected repository, in one Bash call that runs `pr_collect.py list` once for each (the file
 name joins owner and name with two underscores):
 
+Quote every substituted repository as its own shell word — an Azure DevOps name holds spaces
+(`contoso/Core Platform/payments api`), and one unquoted in the `for ... in` list splits into
+several:
+
 ```bash
-for repo in <repo> [<repo> ...]; do
-  python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/pr_collect.py list --repo "$repo" --days <N> --out "<work>/pulls/${repo/\//__}.json"
+for repo in "<repo>" ["<repo>" ...]; do
+  python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/pr_collect.py list --repo "$repo" --days <N> --out "<work>/pulls/${repo//\//__}.json"
 done
 ```
 
@@ -1397,19 +1411,34 @@ pass `--note not_code_ingestion` to the `done` summary.
 
 ## Phase 6: Report and the Review Queue
 
-Run the `done` summary. It writes the run's report file, with the output of `status` in it, and
-prints the only report the person sees. Add a `--note` for each observation made in Phases 0 and
-5, one `--collected` for each repository collected, and leave `--collected` out when the pull
-request phase was skipped:
+First, try to resolve Studio's guided Brain tour link for this checkout:
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/seed_ledger.py summary --plan <work>/plan.json --stage done --collected <work>/pull-requests/<owner>__<name>/collected.json [--collected <work>/pull-requests/<owner>__<name>/collected.json ...] [--extra <work>/freeze-summary.json] [--extra <work>/merge-summary.json]
+python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/studio_tour_url.py
+```
+
+It prints one line, `<studio-origin>/brain?tour=brain-seed`, when this checkout's Fairmind MCP
+points at a host the plugin recognizes (one of the form `<prefix>project-context.<domain>`), and
+prints nothing at all otherwise: no Fairmind MCP configured here, or a host this plugin was not
+told how to read (a custom domain, localhost).
+Never construct this link yourself from `~/.claude.json` or guess at one; pass exactly what this
+script printed, or nothing when it printed nothing.
+
+Run the `done` summary. It writes the run's report file, with the output of `status` in it, and
+prints the only report the person sees. Add a `--note` for each observation made in Phases 0 and
+5, one `--collected` for each repository collected (leave `--collected` out when the pull request
+phase was skipped), and `--studio-tour-url` with the line above's output, when it printed one:
+
+```bash
+python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/seed_ledger.py summary --plan <work>/plan.json --stage done --collected <work>/pull-requests/<owner>__<name>/collected.json [--collected <work>/pull-requests/<owner>__<name>/collected.json ...] [--extra <work>/freeze-summary.json] [--extra <work>/merge-summary.json] [--studio-tour-url <the link printed above>]
 ```
 
 Name `--extra` only for the two summaries that exist (the reference pass and `merge` write them); the report file keeps them under `extras`.
 
-Show its `text` exactly as it comes, as What the person sees describes. Then stop: the person asks
-if they want more.
+Show its `text` exactly as it comes, as What the person sees describes. When this run wrote
+something to the brain and a tour link resolved, that `text` already carries one more line next
+to the Review Queue one: "See what the brain learned: `<link>`" — nothing to add or explain, it
+is already in the text. Then stop: the person asks if they want more.
 
 For details, read the report file. Per source: written, unchanged (this run's `unchanged` and `unchanged_earlier`, what earlier
 runs sent that has not changed), refused by the brain (`refused`, with the detail;
@@ -1460,7 +1489,9 @@ saw; an earlier run's is not carried over. Then:
 Pages land as **proposals**, so the last step is the person's: open the **Review Queue** in
 Studio and confirm or reject each page. A repository file is confirmed on arrival; only the change
 to one a person had confirmed waits there, counted in the report as a revision. A task or a pull
-request does not wait.
+request does not wait. Right beside that step, when this run wrote something and
+`studio_tour_url.py` resolved a link for this checkout, the `done` summary's own `text` already
+named where to see what the brain learned, confirmed and proposed alike — Studio's guided tour.
 
 ## Resuming after a stop
 
@@ -1481,8 +1512,11 @@ compaction instead, `next` on the same plan recovers the position.
   quota (`brain_write_quota_daily`): stop the run and never retry; the `done` summary tells the person.
   Edge-filter refusals and a repository's "Access denied" (`repository_denied`) do not stop the run.
 - `project_repos.py` and `repo_docs.py`: a repository that cannot be read is listed with its reason
-  (`skipped`, `failed`, `truncated`) and the others go on; exit 127 means `gh` is missing and the
-  pull requests and repository files are skipped. Say it in one plain sentence.
+  (`skipped`, `failed`, `truncated`) and the others go on; exit 127 means `gh` or (for an Azure
+  DevOps repository) `az` or its `azure-devops` extension is missing, and the pull requests and
+  repository files are skipped. Say it in one plain sentence. `repo_docs.py` only lists GitHub's
+  `OWNER/NAME` repositories; an Azure DevOps `ok` row it is asked for lands in `failed` ("not an
+  OWNER/NAME repository") — its pull requests still come in, only its documentation files do not.
 - `pr_collect.py`: a failure of one pull request (a usage error, a pull request that cannot become
   a card, a card file that cannot be written, a 403 on that pull request) is recorded in
   `not_collected` with the script's message and the run continues; a `gh` failure for one is retried

@@ -1,6 +1,6 @@
 ---
 name: brain-onboard
-description: Use at the start of a session on a project you do not know yet, or when someone is being onboarded onto one - it reads the project's brief from the company brain in one call (what the project is, its current decisions, its conventions, its known traps, its components, where to look) and then the "why" behind each file you open. Also use when asked to "write the project brief", "regenerate the brief" or "write the company brief" - generation mode assembles the brief from what the brain holds, shows what changed since the confirmed version, and records it as a proposal a person confirms. Also use for "brief me on this project" or "onboard me".
+description: Use at the start of a session on a project you do not know yet, or when someone is being onboarded onto one - it reads the project's brief from the company brain in one call (what the project is, its current decisions, its conventions, its known traps, its components, where to look) and then the "why" behind each file you open. Also use when asked to "write the project brief", "regenerate the brief" or "write the company brief" - generation mode assembles the brief from what the brain holds, shows what changed since the confirmed version, and records it as a proposal a person confirms. Also use for "brief me on this project" or "onboard me", and when asked to "set the project description" of a project that has none.
 ---
 
 # Onboard from the project brief
@@ -41,6 +41,12 @@ proposal** that waits for a person. This is the **brain write-back**, and the pl
 *What leaves your machine* describes it in full under that name — alongside every other route
 by which anything leaves.
 
+Generation mode can make one more write, and only for a project that has no description yet:
+`mcp__Fairmind__General_set_project_description` sends **one or two sentences saying what the
+project is**, which you drafted from what the brain returned or the person told you, with the
+project id. Unlike the brief it is **not a proposal**: it lands on the project at once, for
+everyone on the project, with no review step.
+
 ## Step 0: Preconditions
 
 1. Read `.fairmind/active-context.json` at the repository root. This skill needs the
@@ -59,7 +65,12 @@ by which anything leaves.
    overview is absent, say so and **stop** — do not rebuild the brief out of searches: that
    answer is unreviewed, unfiltered and not the brief anybody confirmed. Without `Brain_ask`,
    say the per-file half is unavailable and go on with the brief. Without `Brain_tell`, say
-   generation mode cannot write, and stop.
+   the brief cannot be written, and stop — unless the person asked only to set the project
+   description, which needs `Brain_overview` and `General_set_project_description`, not
+   `Brain_tell`.
+   `mcp__Fairmind__General_set_project_description`
+   arrives with a later release still: without it, the project description is skipped and the
+   output says so; a brief that was asked for is written all the same.
 4. **The scope is what the platform resolves, not what you pass.** `project` is the
    `project_id` from step 1, left out only for the company brief. On a **read** the platform
    takes the project from the key first: a key minted for one project answers for that project
@@ -73,7 +84,8 @@ by which anything leaves.
    refuses the argument; then the company brief — once a person confirmed it — is one of that
    project's `key_documents`, and R1 says how to find it.
 5. **Choose the mode.** Reading mode, unless a person asked for a brief to be written or
-   regenerated.
+   regenerated. Asked only to set the project description, run generation mode's G1 and G1b
+   and stop there: no brief is written.
 
 ## Reading mode
 
@@ -135,6 +147,13 @@ All nine, always, in this order: `purpose`, `components`, `decisions`, `conventi
 - `empty`, `not_built` or `unavailable` — print the section anyway, with its `absence`
   verbatim. **A section is never left out:** an empty section with nothing beside it reads as
   "the project has none", which is the misreading this mode exists to prevent.
+
+`purpose` also carries `description`: the project's own description, or null. Print its
+`text` first under Purpose, labelled **(the project's own description)**, and say it is cut when
+`truncated` is true: it is not a record of the brain, and nobody reviewed it there. When it is
+null, say the project has no description; this mode never writes one, and a person can ask to
+set it. When `purpose` has no `description` key at all, the platform does not serve the
+description yet: say nothing about one, and never that the project has none.
 
 `key_documents` never lists this scope's own brief: that one is `brief`, above. A brief listed
 there is a document like the others — at project scope the company's, once confirmed, or a
@@ -257,6 +276,45 @@ current, confirmed records, and an answer is considerations a model composed, no
 "current decisions" would quietly absorb what the brain only mentions. A brief states what
 the sections hold and nothing else.
 
+### G1b · The project description, when there is none
+
+The brief's lead says what the project is, and its source is the project's own description:
+`sections.purpose.description` in what G1 read. Skip this step, and say why in the output, when
+the overview's `scope` is `company` (the company has no project description), when `purpose`
+carries no `description` key at all (the platform predates it, and a description written now
+would not be shown), or when `mcp__Fairmind__General_set_project_description` is not in the
+tool list. A skip is never a reason to stop a brief that was asked for: it is written all the
+same. A run asked only for the description ends at the skip, and no brief is written.
+
+When it holds a text, there is nothing to write: the brief's lead uses it. When it is null:
+
+1. **Draft it only from what you were given.** One or two sentences saying what the project is
+   and who it serves, in the words of a `purpose` item or of the brief already stored. When
+   neither says it, do not infer it from components or decisions, which say what was built and
+   not what for: ask the person to say what the project is, in their own words. Their words are
+   a draft like yours, never a yes: step 2 shows them back and asks.
+2. **Show it and ask, on its own.** Being asked for the brief is not a yes for this, and
+   neither is the person's own wording. Show the exact text that will be sent; that it lands on the project at once, visible to everyone on the project and first in
+   the overview's purpose; and that, unlike the brief, **nobody reviews it afterwards**: the yes
+   you ask for is its only review. Offer to send it, to change it, or to skip it.
+3. **On a yes, write it:**
+
+```
+mcp__Fairmind__General_set_project_description(
+    project_id=<the project_id Brain_overview returned>,
+    description=<the text, exactly as approved, at most 1000 characters>,
+)
+```
+
+4. **Read the answer.** `written`: the text is the project's description now. `kept`: the
+   project already had one when the call landed, so use the `description` string the answer returned
+   and never propose to replace it; changing a description is a person's edit on the project.
+   An answer starting `# Error:`: see Error Handling.
+
+After `written` or `kept`, the brief's lead uses the description the answer returned, never the
+null that G1 read; an answer whose `description` is missing or empty counts as none. Declined, skipped or refused, nothing more is sent for it, and the lead says
+the project has no description.
+
 ### G2 · What the write will be compared against
 
 | `brief.state` | What the write does | The diff you show |
@@ -282,7 +340,8 @@ brief; the review queue keeps only the newest.
   node id is one the overview gave you — never one remembered from an earlier session or
   inferred from a title. A gap is a gap: write the absence, not a plausible filler.
 - **Lead first.** The first paragraph says what the project is and what a newcomer must not
-  break. A `minimal` read serves the brief cut to its first 600 tokens, and to 250 when the
+  break. What the project is comes from its own description's `text`, quoted as such and said
+  to be cut when it is; when it has none, say so rather than write one here. A `minimal` read serves the brief cut to its first 600 tokens, and to 250 when the
   bundle is tight, so that paragraph may be all a session sees.
 - **One heading per section, in the overview's order.** A section in state `empty` or
   `not_built` keeps its heading and one line: its `absence`, verbatim.
@@ -304,6 +363,7 @@ brief; the review queue keeps only the newest.
 citing the node ids they rest on.}
 
 ## Purpose
+The project's own description: {description, verbatim | none}
 - {title} ({node_id}): {one line, in the record's own words}
 
 ## Components
@@ -407,7 +467,7 @@ Brief: {confirmed on {valid_at} | proposed, not yet confirmed | none yet: {absen
 {brief content; "(continues: Brain_overview, detail_level brief)" when truncated}
 
 ## What the brain holds now
-- Purpose: {title} ({node_id}); {and N more} | {absence}
+- Purpose: {the project's own description | no description | description not served by this platform}; {title} ({node_id}); {and N more} | {absence}
 - Components: {items} | {absence}
 - Current decisions: {items} | {absence}
 - Conventions: {items} | {absence}
@@ -438,6 +498,8 @@ confirms it in the review queue.
 - Sections carried as absences: {section: absence, for each}
 - Sections not read: {section, for each | none}
 - Project name: {name, from the project list | not found — the project_id stands in its place}
+- Project description: {already set | written | kept: the project already had one | declined |
+  skipped: {why} | refused: {message}}
 ```
 
 ## Error Handling
@@ -449,8 +511,13 @@ at `/fairmind-connect`.
 brief. Say so and stop; the other `mcp__Fairmind__Brain_*` tools are unaffected, and
 `mcp__Fairmind__Brain_ask` still answers for a single file when the developer asks.
 
-**`mcp__Fairmind__Brain_tell` not in the tool list:** generation mode cannot write. Stop; do
-not record the brief through any other door.
+**`mcp__Fairmind__Brain_tell` not in the tool list:** the brief cannot be written. Stop; do
+not record the brief through any other door. A request to set only the project description
+does not need it.
+
+**`# Error:` from `mcp__Fairmind__General_set_project_description`:** nothing was written. Quote
+it; a second call with the same text changes nothing. A brief that was asked for is written
+without a description; a run asked only for the description ends there.
 
 **An MCP error result on `Brain_tell`:** the brain may not offer `Brain_tell` yet, or the
 plugin and the brain disagree on the report's shape. Say so and stop; sending it again
@@ -494,6 +561,7 @@ changed, and it gets one retry.
 ## What this skill does not do
 
 - **It confirms nothing.** A person confirms the brief in the review queue.
+- **It never replaces a project description.** It offers one only to a project that has none.
 - **It keeps no copy in the repository.** The brain holds the brief; a second copy drifts from
   it the day it is confirmed.
 - **It does not replace `mcp__Fairmind__Brain_ask` on a file.** The brief says what the

@@ -230,6 +230,14 @@ with the `node_id`:
 - `conflict` — an item with this title exists and says something different. **Nothing was
   overwritten.** Show the person the difference; on a yes the item is sent again, whole, with
   `revises` set to the `node_id` the answer returned.
+- `possible_duplicates` — the draft **was written**, and the brain names cards it may
+  duplicate. **Stop before the next call** and follow
+  `"${CLAUDE_PLUGIN_ROOT}"/skills/brain-record-decision/references/possible-duplicates.md`:
+  the cards it names are read with
+  `python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/_tell_report.py duplicates`, each is put to the
+  person as a question (the same thing, or a different thing), and on "the same thing" the
+  follow-up is built by `python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/_tell_report.py follow-up`.
+  An answer without the field changes nothing.
 - With `documents`, each `related` entry has its own `state`: `created`, `updated`,
   `unchanged` or `proposed` is linked; `unavailable`, `retry` and `over_cap` are not — name
   the document and its state.
@@ -247,6 +255,8 @@ disagree on the report's shape — update the plugin", and do not send it again.
 - **Never send a status, a `retract` or a `same_as` to confirm anything**, and never present a
   draft as confirmed. The recorded `review_state` is always `proposed`, whatever else the call
   says — a human confirms in the review queue.
+  The one `same_as` this skill sends is the person's own answer about a possible duplicate
+  (`possible_duplicates` above), never a confirmation.
 - **A partial write is a normal outcome and is reported as one:** "the need and two stories
   landed, the four requirements did not" is usable; "some drafts were recorded" is not. A
   child is told only after its parent was.

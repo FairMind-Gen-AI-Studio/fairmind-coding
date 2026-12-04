@@ -326,6 +326,19 @@ def _node_of(reply):
     return node if _binding.nonblank(node) else None
 
 
+_DUPLICATE_TITLE_LIMIT = 40
+
+
+def _duplicate_lines(duplicates):
+    """One status line per candidate the brain named for a decision just
+    recorded. The hook has no person to ask and merges nothing: the line only
+    keeps the candidate where the person can see it. The title is cut first:
+    the line's cap cuts its end, where the node id is."""
+    return [_hook_line.line("Brain", "possible duplicate: " + _tell_report.duplicate_ref(
+                dict(candidate, title=_hook_line.clip(candidate["title"], _DUPLICATE_TITLE_LIMIT))))
+            for candidate in duplicates]
+
+
 def _plain_line(question, outcome, node=None):
     short = _hook_line.clip(question, _QUESTION_TEXT_LIMIT)
     suffix = f" ({node})" if node else ""
@@ -338,14 +351,19 @@ def _plain_line(question, outcome, node=None):
 
 def render(results, server_key, repository):
     """The hook output for the plain answers. `results` is
-    `[(entry, outcome, node)]` in the order they were told.
+    `[(entry, outcome, node, duplicates)]` in the order they were told;
+    `duplicates` are the candidates the answer named, possibly empty.
 
     One status line per question for the person. For the model, the answers the
     brain holds (recorded now, or already there) and the instruction for
     retracting one; a failure adds nothing for the model to act on."""
-    lines = [_plain_line(entry["question"], outcome, node) for entry, outcome, node in results]
-    recorded = [(entry, node) for entry, outcome, node in results if outcome == "written"]
-    held = [(entry, node) for entry, outcome, node in results if outcome == "duplicate"]
+    lines = []
+    for entry, outcome, node, duplicates in results:
+        lines.append(_plain_line(entry["question"], outcome, node))
+        if outcome == "written":
+            lines += _duplicate_lines(duplicates)
+    recorded = [(entry, node) for entry, outcome, node, _ in results if outcome == "written"]
+    held = [(entry, node) for entry, outcome, node, _ in results if outcome == "duplicate"]
     if not (recorded or held):
         return _hook_line.payload("PostToolUse", user="\n".join(lines))
     text = ""
@@ -623,8 +641,10 @@ def _replace(server, report, entry, node, session_id, question, start, down, nod
     if outcome == OUTCOME_OK:
         _answer_memory.remove(session_id, question)
         _answer_memory.remove_by_node(session_id, node_id)
-    return (_hook_line.line("Brain", _overrule_lines(outcome, node, detail)),
-            _overrule_model_text(outcome, entry, node))
+    lines = [_hook_line.line("Brain", _overrule_lines(outcome, node, detail))]
+    if not failure:
+        lines += _duplicate_lines(_tell_report.possible_duplicates(reply))
+    return "\n".join(lines), _overrule_model_text(outcome, entry, node)
 
 
 def run(payload):
@@ -768,13 +788,14 @@ def _record(payload, entries, typed, confirmations, start):
         report = build_report(entry, repository=repository, project=project,
                               git_remote=git_remote, session_id=session_id)
         if report is None:
-            results.append((entry, "untitled", None))
+            results.append((entry, "untitled", None, ()))
             continue
         reply, failure = _tell(server, report, start, down)
         if failure:
-            results.append((entry, failure, None))
+            results.append((entry, failure, None, ()))
         else:
-            results.append((entry, plain_outcome(reply), _node_of(reply)))
+            results.append((entry, plain_outcome(reply), _node_of(reply),
+                            _tell_report.possible_duplicates(reply)))
     if results:
         parts.append(render(results, server["key"], report_repository(repository)))
     return _merge(parts) or None

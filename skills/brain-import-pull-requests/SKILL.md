@@ -72,8 +72,17 @@ Do **not** use it to:
 3. Confirm `mcp__Fairmind__Brain_import_pull_request` is in the tool list by name. It arrives with
    a later platform release than the other `mcp__Fairmind__Brain_*` tools. If it is absent, say so
    and **stop** - never record a pull request through another door.
-4. `gh auth status` must succeed, and `git remote get-url origin` must be a GitHub URL. Otherwise
-   say which of the two failed and stop.
+4. `git remote get-url origin` must be on GitHub or on Azure DevOps (`dev.azure.com`,
+   `<organization>.visualstudio.com`, or their ssh form). Otherwise say so and stop.
+   - **GitHub:** `gh auth status` must succeed. Otherwise say so and stop.
+   - **Azure DevOps:** the Azure CLI with its `azure-devops` extension is required, signed in:
+     `az account show` must succeed and `az extension show --name azure-devops` must find the
+     extension. Otherwise tell the person the commands, `az extension add --name azure-devops`,
+     `az login` (the Azure CLI itself from https://aka.ms/installazurecli) and
+     `az devops configure --defaults organization=https://dev.azure.com/<organization>`, and stop.
+     This is the recommended, most secure way in: no PAT is stored, and it reuses the person's
+     Entra ID sign-in. The collector reads only, through `az devops invoke`; nothing is posted to
+     Azure DevOps.
 5. Get the remote the door may receive:
 
    ```bash
@@ -99,7 +108,8 @@ Do **not** use it to:
 
 ## Step 2: Collect, then show what is about to leave and ask
 
-1. For every chosen number, run (GitHub reads only; nothing is sent anywhere yet):
+1. For every chosen number, run (reads from GitHub or Azure DevOps only; nothing is sent anywhere
+   yet):
 
    ```bash
    python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/pr_collect.py collect --number <n> --out-dir .fairmind/brain-import
@@ -109,15 +119,16 @@ Do **not** use it to:
    for you to read; it is never sent) under `.fairmind/brain-import/<n>/`, and prints a report:
    `card`, `read`, `source_version`, `source_visibility`, `changed_files`, `changed_files_sent`,
    `human_texts` and `logins`. On exit 2, 3, 4 or 5, record the pull request as not collected,
-   with the script's message, and continue. On exit 127 or a `gh` authentication failure, stop:
-   every later one fails the same way.
+   with the script's message, and continue. On exit 127 or a `gh` (or `az`) authentication
+   failure, stop: every later one fails the same way.
 2. **Before the first call, show what is about to leave and ask.** Show:
    - the number of pull requests, noting that each one the brain does not already hold spends one
      unit of the tenant's daily brain write budget and that the check calls spend none;
    - that each card carries the path of every file the pull request changed, up to 300 files, and
      the real number when a list was cut;
-   - that the GitHub login of everyone who took part travels: list the combined `logins`, bots
-     included;
+   - that the login of everyone who took part travels (the GitHub login, or on Azure DevOps the
+     identity's opaque id, a GUID — never the unique name, which is normally the person's
+     work e-mail address): list the combined `logins`, bots included;
    - that a summary and up to five rationale points, written by you from the description and the
      discussion, travel, and that the description and the comments do not (a pull request whose
      summary the brain already holds travels without them: the brain copies them);
@@ -139,7 +150,7 @@ For each pull request, in order, with `<dir>` = `.fairmind/brain-import/<n>`:
    git_remote:   <git_remote from Step 0>
    project:      <project_id from active-context>
    agent:        "brain-import-pull-requests"
-   pull_request: {"source": "github", "id": <the card's id>, "source_version": <the card's source_version>}
+   pull_request: {"source": <the card's source>, "id": <the card's id>, "source_version": <the card's source_version>}
    ```
 
    A check has no `summary`. The brain answers `{"status": "ok", "updated": false,
@@ -363,10 +374,10 @@ the top and write once more; a second refusal is recorded and the batch continue
 **`{'message': 'Brain pull request import failed'}`:** a server fault. Retry once after repeating step 3 point 4 (the check), then record it
 and continue.
 
-**Collector exits:** 2 (usage, an open pull request without the flag, not found), 3 (`gh`
+**Collector exits:** 2 (usage, an open pull request without the flag, not found), 3 (`gh` or `az`
 failed), 4 (cannot become a card: an identifier over the door's cap, more than 100 participants)
-and 5 (the card files cannot be written) skip that pull request; 127 (`gh` missing) stops
-everything.
+and 5 (the card files cannot be written) skip that pull request; 127 (`gh` missing, or on Azure
+DevOps `az` or its `azure-devops` extension missing) stops everything.
 
 **Stager exits:** 2 (a card the door would refuse: fix `words.json`), 3 (an input is not
 readable JSON), 4 (already staged: when an erased person took part, stage again with `--restage`; otherwise send it), 5 (the output

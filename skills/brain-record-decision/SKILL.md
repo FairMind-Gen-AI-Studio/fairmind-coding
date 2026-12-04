@@ -272,6 +272,13 @@ happen. Report the `state` as the answer gives it, never as you expect it:
   answer's `message` says: with `revises` set to the `node_id` the answer returned, or —
   when the message offers only `replaces` — as a replacement naming that `node_id` in
   `replaces`, with the person's reason.
+- `possible_duplicates` — the record **was written**, and the brain names cards it may
+  duplicate. **Stop before the next call** and follow `references/possible-duplicates.md`:
+  the cards it names are read with
+  `python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/_tell_report.py duplicates`, each is put to the
+  person as a question (the same thing, or a different thing), and on "the same thing" the
+  follow-up is built by `python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/_tell_report.py follow-up`.
+  An answer without the field changes nothing.
 - With `replaces`, `replaces_outcome` says what happened to the old decision: `superseded`
   (it is no longer current), `proposed` (a proposal waits for a person; the old decision is
   still current), `kept` (the old decision could not be ended — a person rejected it, a
@@ -298,6 +305,8 @@ report's shape — update the plugin", and do not send it again.
   an issue as confirmed. Report a decision as `taken` and an issue as `proposed`, whatever
   else the call says — an issue's confirmation happens in the review queue and is a person's
   act. A change of mind about a decision is a replacement.
+  The one `same_as` this skill sends is the person's own answer about a possible duplicate
+  (`possible_duplicates` above), never a confirmation.
 - **Never append to `.fairmind/insights/decisions.jsonl`.** That file is the log the agents of
   a loop keep and `/fairmind-sync-insights` flushes. The brain door already stores the
   decision where Agentic Insights reads decisions from — `Insights_get_decisions` returns it

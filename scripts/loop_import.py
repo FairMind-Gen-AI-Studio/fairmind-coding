@@ -658,6 +658,53 @@ def _run_gap_report_or_emit(args):
     return _emit(args, draft, classification)
 
 
+def _write_state_locked(state_path, state):
+    """Write the new loop-state.json under the engine's state lock, so it waits
+    for an evaluation or verb in flight on the same file instead of replacing
+    what that invocation is about to save. Returns False, with the reason on
+    stderr, when the lock never frees.
+
+    The lock is held for this one write ONLY and is released before `_emit`
+    spawns admit_check.py: that child takes the same lock, an flock is held per
+    open file description, so a parent still holding it would make the child
+    wait out the whole lock bound."""
+    import run_gate_checks as roc
+
+    # The lock file lives beside the state; `_atomic_write_json` would create
+    # the directory, but only after the lock needs it.
+    makedirs_ignored(os.path.dirname(os.path.abspath(state_path)))
+    with roc.state_write_lock(state_path) as proceed:
+        if not proceed:
+            print("--emit: could not take the loop-state lock; nothing was written",
+                  file=sys.stderr)
+            return False
+        _atomic_write_json(state_path, state)
+    return True
+
+
+def _point_at_red_marker_gap(state_path):
+    """After `--emit`'s admission pass, say what a `red_first` quarantine means
+    HERE. Nothing the descriptors point at exists yet, so an exit-code check is
+    quarantined for lacking `admission.red_marker` (the literal string its
+    failing assertion prints) — the honest outcome, and one that must not read
+    as a dead end: the checker authors the test, declares the marker and
+    re-admits. Best-effort: an unreadable state file prints nothing."""
+    try:
+        with open(state_path, encoding="utf-8") as fh:
+            quarantine = json.load(fh).get("quarantine") or []
+    except (OSError, ValueError, AttributeError):
+        return
+    ids = [q.get("id") for q in quarantine
+           if isinstance(q, dict) and q.get("gate_failed") == "red_first"
+           and "admission.red_marker" in str(q.get("reason", ""))]
+    if ids:
+        print(f"--emit: {len(ids)} check(s) are quarantined at red_first over admission.red_marker: "
+              f"{ids}. Their tests are not authored yet; the checker authors each test, sets "
+              "admission.red_marker on the descriptor as its quarantine reason says, then "
+              "re-admits it with admit_check.py --id <id> (the /fairmind-loop Phase 0b step).",
+              file=sys.stderr)
+
+
 def _emit(args, draft, classification):
     """`--emit`: write loop-state.json + the reusable contracts-dir copy +
     the persisted gap report, then invoke admission as a subprocess. Exits 0
@@ -673,7 +720,8 @@ def _emit(args, draft, classification):
     gap_report = build_gap_report(draft, classification)
 
     try:
-        _atomic_write_json(args.state, state)
+        if not _write_state_locked(args.state, state):
+            return 1
         contract_copy_path = os.path.join(args.contracts_dir, f"{args.task_ref}.json")
         _atomic_write_json(contract_copy_path, state["contract"])
         # Persisted next to the contract copy so the gap report the human
@@ -695,6 +743,7 @@ def _emit(args, draft, classification):
         print(f"--emit: could not invoke admit_check.py: {exc}", file=sys.stderr)
         return 1
 
+    _point_at_red_marker_gap(args.state)
     return 0
 
 
