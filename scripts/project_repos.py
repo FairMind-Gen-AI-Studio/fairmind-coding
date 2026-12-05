@@ -35,7 +35,7 @@ source_visibility}`.
     url in the listing, an id that is not 24 lowercase hex characters, a name
     that two repositories of the project share and this one needs to be bound
     by, or, unless `--no-access-check`, a `gh repo view` or `az devops invoke`
-    that failed; `detail` says why).
+    that failed or did not answer with the repository; `detail` says why).
   * `source_visibility` comes from that same `gh repo view` or, on Azure
     DevOps, the project's own visibility read with `az devops invoke`:
     `public`, `private`, or `restricted` for `internal`; any other value is
@@ -69,9 +69,9 @@ from _binding import is_object_id
 from _fm_ignore import makedirs_ignored
 from _plugin_policy import _atomic_write_json
 from audit_run_meta import normalize_git_remote
-from pr_collect import (AzError, AzMissing, az_invoke, is_azure,
-                        parse_azure_remote, parse_github_remote,
-                        public_remote, visibility_of)
+from pr_collect import (AzError, AzMissing, azure_project,
+                        azure_repository, is_azure, parse_azure_remote,
+                        parse_github_remote, public_remote, visibility_of)
 
 EXIT_USAGE, EXIT_UNREADABLE, EXIT_WRITE, EXIT_NO_GH = 2, 3, 5, 127
 
@@ -261,7 +261,8 @@ def _check_github_access(row):
 
 def _check_azure_access(row):
     """The Azure DevOps equivalent of `_check_github_access`: a read-only
-    `az devops invoke` on the repository itself (existence and access), then
+    `az devops invoke` on the repository itself (existence and access; an
+    answer that lists repositories counts only when this one is in it), then
     one on its project for the visibility `gh repo view` gives in one call.
     `az` or its `azure-devops` extension missing (`AzMissing`) is not caught
     here: like `gh` missing, it stops the whole run before any other row is
@@ -269,9 +270,8 @@ def _check_azure_access(row):
     org, project, name = row["repo"].split("/")
     org_url = "https://%s/%s" % (_AZURE_HOST, org)
     try:
-        az_invoke(org_url, "git", "repositories",
-                 {"project": project, "repositoryId": name})
-        info = az_invoke(org_url, "core", "projects", {"projectId": project})
+        azure_repository(org_url, project, name)
+        info = azure_project(org_url, project)
     except AzMissing:
         raise
     except AzError as err:

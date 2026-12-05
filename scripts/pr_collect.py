@@ -31,7 +31,11 @@ goes through the person's own `az` with the `azure-devops` extension, as
 read-only `az devops invoke` calls (REST 7.1). That is a requirement: without
 `az` or the extension the collector exits 127 naming
 `az extension add --name azure-devops` and `az login`; a login that is gone
-exits 3. The card is the same shape with `source` `azure_devops`, `id`
+exits 3. `az devops invoke` cannot be told which of two REST locations of one
+resource to call, so the list is narrowed by the repository's GUID (resolved
+once per list; exit 3 when it cannot be), any row of another repository is
+discarded, and a single pull request of another repository is refused as not
+found. The card is the same shape with `source` `azure_devops`, `id`
 `<repository GUID>/<number>` (a rename keeps it), the web page as `url`, and:
 a completed pull request is `merged` (its `lastMergeCommit` is the merge
 commit), an abandoned one `closed`, an active one `open`; a login is the
@@ -101,7 +105,11 @@ pull request twice. `--resume` continues only an unfinished collect of the same
 repository and window: a finished one, or one of another repository or window,
 is started over, so a later run sees the pull requests as they are now. With
 `--days`, an unfinished collect that began the day before keeps its first day,
-so a collect that straddles UTC midnight does not start over. A `gh` failure for one pull request
+so a collect that straddles UTC midnight does not start over. An Azure DevOps
+report also carries `"listing": "repository-id"`; an Azure report without it
+was listed before the list was filtered by repository and is never continued:
+it is started over (a `--days` window still keeps its first day) and the
+`card.json` and `read.md` of its entries are removed. A `gh` failure for one pull request
 is retried on later calls (three attempts in all, counted only when the pull
 request is actually tried and fails on its own account) before it is settled in `not_collected`; a failure
 every call would share (a login that expired, a rate limit) ends the run with
@@ -778,6 +786,8 @@ AZURE_CHANGES_PAGE = 2000
 # window: 500 pages of 100 is 50,000, well past any real backlog. Hitting it
 # is reported, never a silent cap.
 AZURE_LIST_MAX_PAGES = 500
+# The mark of a window report whose rows were filtered by the repository.
+AZURE_LISTING = "repository-id"
 AZURE_SETUP = ("install the Azure CLI (https://aka.ms/installazurecli), add "
                "its extension with `az extension add --name azure-devops`, "
                "then sign in with `az login`")
@@ -917,6 +927,50 @@ def az_invoke(org_url, area, resource, route, query=None):
     return answer
 
 
+def _azure_rows(answer):
+    """The objects of an `az devops invoke` answer. Where a Get and a List
+    location share an area and resource name, the CLI picks one: the answer
+    is either the object itself or `{"value": [...]}`."""
+    rows = answer["value"] if isinstance(answer.get("value"), list) \
+        else [answer]
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def _same_name(found, wanted):
+    return str(found or "").casefold() == wanted.casefold()
+
+
+def _azure_is_repository(node, project, name):
+    """Whether a repository object names this repository. The project is
+    compared only when the object carries it."""
+    node = node or {}
+    owner = (node.get("project") or {}).get("name")
+    return _same_name(node.get("name"), name) \
+        and (not owner or _same_name(owner, project))
+
+
+def azure_repository(org_url, project, name):
+    """The repository object, with its GUID, from either answer shape; never
+    one of another name."""
+    answer = az_invoke(org_url, "git", "repositories",
+                       {"project": project, "repositoryId": name})
+    for row in _azure_rows(answer):
+        if row.get("id") and _azure_is_repository(row, project, name):
+            return row
+    raise AzError("az devops invoke did not answer with the repository %s of "
+                  "project %s" % (name, project))
+
+
+def azure_project(org_url, project):
+    """The project object. From a list answer, only the asked project; `{}`
+    when it is not in it."""
+    answer = az_invoke(org_url, "core", "projects", {"projectId": project})
+    if not isinstance(answer.get("value"), list):
+        return answer
+    return next((row for row in _azure_rows(answer)
+                 if _same_name(row.get("name"), project)), {})
+
+
 def azure_author(identity):
     """An Azure DevOps identity as a participant: the identity's own opaque
     `id` (a GUID) as the login, so no e-mail address (the `uniqueName` is
@@ -959,7 +1013,12 @@ def _branch(ref):
 
 
 def azure_list_pull_requests(repo, states, since, limit):
-    """Newest first by the merge or close time (the creation time for an open
+    """The repository's pull requests. The project-scoped list location is
+    the one `az devops invoke` calls, and it drops a route `repositoryId`: the
+    repository is narrowed by its GUID in the query, and a row that does not
+    name that GUID is discarded.
+
+    Newest first by the merge or close time (the creation time for an open
     one). A window asks the server for pull requests closed (or, when open,
     created) since its first day, and checks every date again here.
 
@@ -970,22 +1029,26 @@ def azure_list_pull_requests(repo, states, since, limit):
     `AZURE_LIST_MAX_PAGES`, a bound sane for any real backlog; hitting it is
     reported on stderr, never a silent cap."""
     org_url, _, project, name = _azure_parts(repo)
+    repository_id = str(azure_repository(org_url, project, name)["id"])
     rows = []
     for state in states:
         status = AZURE_STATUS[state]
         skip = 0
         for page_number in range(1, AZURE_LIST_MAX_PAGES + 1):
-            query = {"searchCriteria.status": status, "$top": AZURE_PAGE,
-                     "$skip": skip}
+            query = {"searchCriteria.status": status,
+                     "searchCriteria.repositoryId": repository_id,
+                     "$top": AZURE_PAGE, "$skip": skip}
             if since:
                 query["searchCriteria.minTime"] = since + "T00:00:00Z"
                 query["searchCriteria.queryTimeRangeType"] = (
                     "created" if status == "active" else "closed")
             page = az_invoke(org_url, "git", "pullRequests",
-                             {"project": project, "repositoryId": name},
-                             query).get("value") or []
+                             {"project": project}, query).get("value") or []
             for node in page:
                 if not node or node.get("pullRequestId") is None:
+                    continue
+                owner = (node.get("repository") or {}).get("id")
+                if not _same_name(owner, repository_id):
                     continue
                 created = node.get("creationDate")
                 closed = node.get("closedDate") if status != "active" else None
@@ -995,8 +1058,7 @@ def azure_list_pull_requests(repo, states, since, limit):
                 number = int(node["pullRequestId"])
                 rows.append({
                     "number": number,
-                    "id": "%s/%d" % ((node.get("repository") or {}).get("id")
-                                     or repo, number),
+                    "id": "%s/%d" % (owner, number),
                     "title": node.get("title") or "",
                     "state": azure_state(node.get("status")),
                     "url": _azure_web_url(repo, number),
@@ -1106,6 +1168,11 @@ def azure_build_card(repo, number, allow_open, agent_accounts=()):
         raise
     if pr.get("pullRequestId") is None:
         raise UsageError("pull request %s#%d not found" % (repo, number))
+    # The location that answers may find a pull request by its number alone.
+    if not _azure_is_repository(pr.get("repository"), project, name):
+        raise UsageError("pull request %s#%d not found: az did not answer "
+                         "with a pull request of this repository"
+                         % (repo, number))
     state = azure_state(pr.get("status"))
     if state == "open" and not allow_open:
         raise UsageError("open pull request: pass --allow-open only when the "
@@ -1123,8 +1190,7 @@ def azure_build_card(repo, number, allow_open, agent_accounts=()):
         author, conversation + thread_comments + voters, AZURE_SOURCE)
     paths, file_count = changed_files(
         azure_changed_paths(org_url, project, name, number), ())
-    project_info = az_invoke(org_url, "core", "projects",
-                             {"projectId": project})
+    project_info = azure_project(org_url, project)
     status = pr.get("status")
     said = _attributed(conversation + thread_comments)
     version = compute_source_version(
@@ -1544,6 +1610,25 @@ def _is_card_report(report):
                for p in report["pull_requests"])
 
 
+def _discard_cards(out_dir, report):
+    """Remove the card and reading files of the entries of a report that is
+    not trusted, so that nothing reading the card directories (`busiest`)
+    finds them. A staged `write.json` stays."""
+    for entry in report["pull_requests"]:
+        number = entry.get("number") if isinstance(entry, dict) else None
+        if not isinstance(number, int):
+            continue
+        for name in ("card.json", "read.md"):
+            target = os.path.join(out_dir, str(number), name)
+            try:
+                os.remove(target)
+            except FileNotFoundError:
+                pass
+            except OSError as err:
+                raise WriteError("cannot remove %s: %s" % (
+                    target, err.strerror or err.__class__.__name__))
+
+
 def collect_window(repo, since, out_dir, max_seconds, resume,
                    agent_accounts=()):
     """Collect every merged or closed pull request of the window, one at a
@@ -1551,6 +1636,13 @@ def collect_window(repo, since, out_dir, max_seconds, resume,
     rows = list_pull_requests(repo, ("MERGED", "CLOSED"), since, None)
     path = os.path.join(out_dir, "collected.json")
     report = _read_report(path) if resume else None
+    # An Azure DevOps report without the mark was listed before the list was
+    # filtered by repository: it may hold other repositories' pull requests.
+    if (report is not None and is_azure(repo)
+            and report.get("repository") == repo
+            and report.get("listing") != AZURE_LISTING):
+        _discard_cards(out_dir, report)
+        report = None
     # Only an unfinished collect of this same window is continued. A finished
     # one, or one of another window, describes pull requests that may have
     # changed since, so it is started over.
@@ -1565,6 +1657,8 @@ def collect_window(repo, since, out_dir, max_seconds, resume,
                 for p in report["not_collected"]}
     todo = [r for r in rows if r["number"] not in done]
     report.update(since=since, repository=repo, complete=False)
+    if is_azure(repo):
+        report["listing"] = AZURE_LISTING
     start, handled, now, stopped = _clock(), 0, 0, False
     for row in todo:
         if handled and _clock() - start >= max_seconds:
