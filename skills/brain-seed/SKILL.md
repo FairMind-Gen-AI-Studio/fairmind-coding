@@ -13,7 +13,7 @@ in the project's repositories, the tasks of the tracker projects and lists a per
 the pull requests of the last N days (90 by default) from every repository of the project that the
 person selects. The repositories come from the project in FairMind Studio, never from the checkout
 the skill runs in. A task of a project or list last touched before the window is not sent, however many the tracker holds; an epic the person picks is not cut by the window, and neither is anything under it. Sub-agents on a small
-model list, summarise and read; scripts do the mechanical work and only the sender calls the brain.
+model list, summarise and read; scripts do the mechanical work: the sender calls the brain for the cards, and `seed_selection.py` calls it to read and to save the project's saved choices.
 Documents are sent by **this session itself**. Tasks and pull requests are sent by
 `seed_send.py`, a script on this computer, through the project's FairMind MCP connection (the same address
 and key this session uses), and by this session itself when the script cannot use that connection.
@@ -67,7 +67,7 @@ Do **not** use it to:
 - Run on a checkout that is not connected to a Fairmind project (Phase 0 stops).
 
 It runs from any checkout of the project: the repositories come from the project, so every checkout
-of it lists the same repositories (the ledger and the saved selection live in the checkout).
+of it lists the same repositories (the ledger lives in the checkout; the saved selection is kept by FairMind for the project, with a copy in the checkout).
 
 It must run in the main session: the sub-agents it starts cannot start sub-agents of their own.
 
@@ -80,6 +80,7 @@ you and keeps its internal names; what reaches the person is fixed here. By defa
 - two screens, each one `AskUserQuestion` call: **screen 1** in Phase 1 (what to learn from) and
   **screen 2** in Phase 3 (the plan and the yes);
 - one fixed line at the start of Phases 2 and 4;
+- one line at the end (Phase 6) about the project's saved choices, after the report;
 - the `text` that `seed_ledger.py summary` prints, shown **exactly as it comes**, never reworded,
   shortened or extended: the estimate inside screen 2 (Phase 3), what is about to be sent at the
   start of Phase 5, and the end of the run in Phase 6. In an English conversation show it
@@ -89,7 +90,7 @@ you and keeps its internal names; what reaches the person is fixed here. By defa
 **Screens.** There are two main screens. Besides them there is only: one follow-up for each answer
 that leaves a scope open (the tracker projects, lists or epics; the document space or folder; the
 numbered pick after `Let me choose`); the one-time question about the accounts of ClickUp integrations
-(Phase 2, ClickUp token path only); the re-ask of Phase 4 step 6; the separate setup mode question of Phase 3 (only when the run is
+(Phase 2, ClickUp token path only); the re-ask of Phase 4 step 6; the question of Phase 3 when someone changed the project's saved choices during the run (at most twice); the separate setup mode question of Phase 3 (only when the run is
 large and the setup mode door is present); the offer of Phase 6 to close a setup mode this run opened (closed only after a yes); and screen 2 asked again when the answer was not
 `Proceed`.
 
@@ -117,7 +118,11 @@ options; every option has a description. Leave out a question, or an option, who
    yourself.** If the file is missing or a key is absent, **stop** and offer `/fairmind-connect`.
 2. Set `<work>` to `<base_path>/brain-seed/run/`. Sub-agents write there, and the path guard admits
    writes only under `base_path`. The ledger stays at `.fairmind/brain-seed/ledger.json`, outside
-   `<work>`.
+   `<work>`. Also make up `<tag>` once: eight random lowercase letters and digits, new for this run
+   and never reused. It names the two files this run reads FairMind's saved choices into,
+   `<work>/selection-read-<tag>.json` and `<work>/selection-first-<tag>.json`, so that another
+   session working in this checkout at the same time never hands this run its read, nor this run
+   hands it one.
 3. The tools are named exactly `mcp__Fairmind__<Name>`. Check each door by name in the tool list:
    - `mcp__Fairmind__Brain_tell`: absent, the documents are skipped. That includes repository files.
    - `mcp__Fairmind__Brain_import_tracker_item`: absent, the **task phase is skipped**. It arrives with a later platform release than the other brain tools. Never
@@ -136,8 +141,9 @@ options; every option has a description. Leave out a question, or an option, who
    succeed (add the extension with `az extension add --name azure-devops`, then `az login` — the
    recommended, most secure way in, since it stores no PAT and reuses the person's Entra ID
    sign-in). Ask the project for its repositories (a tool that is absent or a call that
-   fails skips both too), first delete `<work>/repositories-answer.md` and `<work>/repositories.json`,
-   so that a failed listing never leaves last run's rows to bind a page, then save the answer
+   fails skips both too), first delete `<work>/repositories-answer.md` and `<work>/repositories.json`, so that a failed
+   listing never leaves last run's rows to bind a page (a read of the saved choices needs no
+   clearing: its files carry this run's `<tag>`, so no earlier read can be used again), then save the answer
    **verbatim** (the text exactly as it came, nothing added, dropped or reordered) to
    `<work>/repositories-answer.md`, and build the list:
 
@@ -251,18 +257,31 @@ line, in the person's language, that says what to do:
    python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/clickup_read.py check --local
    ```
 
-   It prints `{"token_set": true}` or `{"token_set": false}`. When Phase 0 left
-   an `ok` row, also read what was chosen last time, and keep the answer for Q4 and the tracker
-   follow-up:
+   It prints `{"token_set": true}` or `{"token_set": false}`. Whenever Phase 0 wrote
+   `<work>/repositories.json` (an `ok` row or not), also read what was chosen last time for this
+   project, and keep the answer for Q4 and the tracker follow-up. This asks FairMind for the
+   project's saved choices with the project id alone, before any yes, and writes nothing to FairMind
+   (it keeps the answer in `<work>/selection-read-<tag>.json`, the first answer of the run in
+   `<work>/selection-first-<tag>.json`);
+   say nothing about it:
 
    ```bash
-   python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/seed_selection.py show --project <project_id> --repositories <work>/repositories.json
+   python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/seed_selection.py pull --project <project_id> --repositories <work>/repositories.json --read <work>/selection-read-<tag>.json --first <work>/selection-first-<tag>.json
    ```
 
-   It prints `{saved, same_as_last_time, new_repositories, gone_repositories}`: `saved` is the
-   earlier selection or null, `same_as_last_time` the `owner/name` of the current repositories it
-   chose, `new_repositories` the repositories of the project that selection neither chose nor
-   declined, and `gone_repositories` the chosen ones the project no longer lists.
+   It prints `{saved, same_as_last_time, new_repositories, gone_repositories, source, server,
+   version, message, is_active}`: `saved` is the earlier selection or null (FairMind's copy
+   when `source` is `"server"`, this checkout's own when it is `"local"`), `same_as_last_time` the
+   `owner/name` of the current repositories it chose, `new_repositories` the repositories of the
+   project that selection neither chose nor declined, and `gone_repositories` the chosen ones the
+   project no longer lists. `server` says what FairMind answered (`ok`, `absent`, `older`,
+   `refused`, `unreachable`, `no_route`); anything but `ok` leaves the checkout's own copy in use,
+   and nothing is said about it here: Phase 6 says it once. Keep `server`: screen 2 words its sentence
+   about the saved choices by it. Keep `version` too: Phase 3 compares a later read with it.
+   `local_unreadable: true` means this computer's copy could not be read; it is left as it is, the
+   run goes on as if none was saved here, and Phase 6 says it once. If `pull` exits non-zero, run it once more; if it fails again go on
+   without a read, run Phase 3's `save` without `--read` and `--first` (this computer only), and let
+   Phase 6 say so.
 2. Ask **screen 1**, one `AskUserQuestion` call with the four questions below. Build the options
    from the connections found in step 1. The window applies to the tasks of projects, spaces, folders and lists (by their last update) and to pull requests; an epic the person picks comes whole, whatever its dates.
 
@@ -301,7 +320,7 @@ line, in the person's language, that says what to do:
    brain neither refused nor failed to reach: there is then nothing to select. The save differs
    between the two (Phase 3).
 
-   When `seed_selection.py show` returned a saved selection, the first option of Q4 reads
+   When `seed_selection.py pull` returned a saved selection, the first option of Q4 reads
    `Same as last time (Recommended)` and `All <N>` loses its suffix. It selects the repositories
    of `same_as_last_time` (their `owner/name`), never a new one. Its description names the
    repositories of `new_repositories` and says they are **not** included, and that `Let me choose`
@@ -619,7 +638,7 @@ question as `<estimate text>`; use the project's name, never its id.
   - `None` — "Send no documents this time."
   - `Let me choose` — "I'll show a numbered list; reply with the numbers to keep."
 - **Q2** — header `Plan`:
-  - Question: "<estimate text> Send this to the FairMind brain of <project name>? A unit is one write, taken from your workspace's daily allowance. If the allowance runs out, the run pauses and continues from the same point next time.[ Only when the total is large: A setup mode can raise the write budget for this project for a few days; I will ask about it separately, and nothing is opened without your yes.] [ Without the setup mode door: For a run this size your FairMind contact can open a setup window instead.] A send that arrives altered is sent once more, which can cost one more unit each, and this yes covers that. The task and pull request cards are sent by a script on this computer, through the same FairMind connection this session uses, or by this session itself when the script cannot use that connection. If the final count comes out higher than shown, I'll ask again. Reading the tasks also uses about two calls per task brought in on your tracker connection, which may have its own daily limit. Tickets that the pull requests cite are read by id through the same connection even when they lie outside the projects you picked, and the text of each new or changed pull request is read on this computer to find those references; a ticket found is read with its comments, together with the tasks or epics above it, and is sent like the others, so the tickets found can add tasks to the count. What leaves this computer: for each task and pull request, a short card with a summary I write here from its text (the description and comments themselves are not sent), the tracker account ids and GitHub logins of the people involved (never display names), commit ids, the paths of the files each pull request changed, and the remote address of each repository without credentials; for pages, only the link, the title and a short summary written here, or only the link and its version when the brain already holds a summary of that version (a local file goes whole); for a file kept in a repository, its title, where it is kept (repository, path, commit and branch), a short code that identifies its content, whether the repository is public, private or internal, and a short summary written here, never its text. Apart from the request for this project's repository list (it carried the project id) and a test call with made-up data, nothing has left this computer yet."
+  - Question: "<estimate text> Send this to the FairMind brain of <project name>? A unit is one write, taken from your workspace's daily allowance. If the allowance runs out, the run pauses and continues from the same point next time.[ Only when the total is large: A setup mode can raise the write budget for this project for a few days; I will ask about it separately, and nothing is opened without your yes.] [ Without the setup mode door: For a run this size your FairMind contact can open a setup window instead.] A send that arrives altered is sent once more, which can cost one more unit each, and this yes covers that. The task and pull request cards are sent by a script on this computer, through the same FairMind connection this session uses, or by this session itself when the script cannot use that connection. If the final count comes out higher than shown, I'll ask again. Reading the tasks also uses about two calls per task brought in on your tracker connection, which may have its own daily limit. Tickets that the pull requests cite are read by id through the same connection even when they lie outside the projects you picked, and the text of each new or changed pull request is read on this computer to find those references; a ticket found is read with its comments, together with the tasks or epics above it, and is sent like the others, so the tickets found can add tasks to the count. What leaves this computer: for each task and pull request, a short card with a summary I write here from its text (the description and comments themselves are not sent), the tracker account ids and GitHub logins of the people involved (never display names), commit ids, the paths of the files each pull request changed, and the remote address of each repository without credentials; for pages, only the link, the title and a short summary written here, or only the link and its version when the brain already holds a summary of that version (a local file goes whole); for a file kept in a repository, its title, where it is kept (repository, path, commit and branch), a short code that identifies its content, whether the repository is public, private or internal, and a short summary written here, never its text. [ Only when Phase 1's `server` was `ok` or `absent`: Your choices on these screens (the repositories you keep or leave out, the tracker lists, the window and the documents) are also saved for this project in FairMind, with the account of your key and the date next to each one you add, so that every copy of the project, and the daily import once someone switches it on, start from them.] [ Otherwise: Your choices on these screens will be kept on this computer only this time, because <your FairMind server cannot keep them yet, when `server` was `older`; FairMind's saved choices could not be read just now, for any other value, or when `pull` failed>.] Apart from the requests for this project's repository list and its saved choices (both carried the project id) and a test call with made-up data, nothing has left this computer yet."
   - `Proceed` — "Read what you approved, write the cards and send them now. Everyone on the project can read what is stored."
   - `Change` — "Go back and choose different sources or a different window. Nothing is sent."
   - `Cancel` — "Stop here. Nothing is collected or sent; the list I made stays on this computer only."
@@ -632,8 +651,8 @@ with the person's own token and not through a connection: "Reading the tasks als
 calls per task brought in on your tracker connection, which may have its own daily limit." becomes
 "Reading the ClickUp tasks also takes about two requests per task brought in, sent to ClickUp
 with your own API token, which has no daily limit."; "read by id through the same connection" becomes "read by id from ClickUp with the
-same token"; and "Apart from the request for this project's repository list (it carried the
-project id) and a test call with made-up data" gains "the reads from ClickUp with your token,"
+same token"; and "Apart from the requests for this project's repository list and its saved
+choices (both carried the project id) and a test call with made-up data" gains "the reads from ClickUp with your token,"
 before "and a test call".
 
 **Only `Proceed` on this screen is the yes.** A yes typed earlier, or in Other text, is not a yes:
@@ -663,30 +682,78 @@ Phase 6. A refusal is said in one plain line and the run goes on at the daily bu
 - `other_project`, `operator_window`, `not_open`: the mode belongs to someone else or is not open;
   change nothing.
 
-**After `Proceed`, and only then,** save what was approved, so that the next run can offer it
-again. Run this once, with the tracker's name or `none`, one `--root` for each project, list or
+**After `Proceed`, and only then,** save what was approved, so that the next run, in this
+checkout or in another copy of the project, can offer it again: the script keeps it on this computer
+and, through the same FairMind connection this session uses, for the project in FairMind. Run this
+once, with the tracker's name or `none`, one `--root` for each project, list or
 epic picked (on the ClickUp token path the same `<kind>:<id>` text that `clickup_read.py list --root`
 took), and one `--document` for the link of each ticked page. For the repositories:
 
-- `All`: neither `--repo` nor `--undecided` (every repository chosen).
+- `All`: one `--repo` for each repository Q4 listed.
 - `Let me choose`: one `--repo` for each selected repository; the rest are declined.
-- `Same as last time`: one `--repo` for each `same_as_last_time` entry and one `--undecided` for
-  each `new_repositories` entry, so that a repository the person has not seen yet is offered
-  again. When `same_as_last_time` is empty, pass just the `--undecided` ones: nothing is chosen.
+- `Same as last time`: one `--repo` for each `same_as_last_time` entry Q4 listed and one
+  `--undecided` for each `new_repositories` entry Q4 listed, so that a repository the person has
+  not seen yet is offered again. When `same_as_last_time` is empty, pass just the `--undecided` ones: nothing is chosen.
 - `None`, or Phase 0 left no `ok` row: `--no-repositories`.
 - Q4 not asked because the pull request door is absent or predates cards, or because the probe of
   no `ok` row passed: `--keep-repositories`
   when a selection was saved before (`saved` is not null), otherwise one `--undecided` for every
   `ok` row (nothing chosen, nothing declined).
 
-A repository this run could not see keeps its saved state, chosen or declined. When Phase 0 wrote
+Whenever Q4 was asked, add one `--unlisted` for each `ok` row Q4 did not list (its probe did not
+pass): the person was never shown it, so no answer chooses or declines it. A repository this run
+could not see, or did not show, keeps its saved state, chosen or declined, or stays in neither list. When Phase 0 wrote
 no `repositories.json` there is nothing to save against: save nothing.
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/seed_selection.py save --project <project_id> --repositories <work>/repositories.json [--repo <owner/name> ...] [--undecided <owner/name> ...] [--no-repositories | --keep-repositories] --tracker <name|none> [--root <id> ...] --days <N> [--document <link> ...]
+python3 "${CLAUDE_PLUGIN_ROOT}"/scripts/seed_selection.py save --project <project_id> --repositories <work>/repositories.json [--repo <owner/name> ...] [--undecided <owner/name> ...] [--unlisted <owner/name> ...] [--no-repositories | --keep-repositories] --tracker <name|none> [--root <id> ...] --days <N> [--document <link> ...] --read <work>/selection-read-<tag>.json --first <work>/selection-first-<tag>.json
 ```
 
-Any answer other than `Proceed` saves nothing.
+It uses the read of Phase 1 once: it refuses (exit 2, "read the selection again first") a read that is
+missing, was made for another project or was already used, and it prints `{file, project, saved,
+server, message, created, is_active, version}`. Keep `server` for Phase 6. When Phase 1 could not
+read the saved choices (its `server` was not `ok` or `absent`) the script makes no call and prints
+`server: "skipped"`, with the read's own `server` as `reason`; the copy in this checkout is written in
+every case except a conflict. `--first` makes `--keep-repositories` keep the lists this run started
+from, never another person's.
+
+The **local save** is the same `save` command without `--read`, keeping `--first` when Phase 1's
+`pull` succeeded (and without it when it did not): it writes the copy on this computer only and
+calls nothing. Only when it exits 0 are the choices on this computer; otherwise they are saved
+nowhere, and Phase 6 says that instead.
+
+**Exit 2 because of the read.** Run Phase 1's `pull` once more. If the `version` it prints is the
+one Phase 1's read printed (both null counts as the same), run the same `save` once. If it differs,
+someone changed the saved choices meanwhile, and saving now would replace their change without the
+person seeing it: ask the `Selection` question of a conflict below, with this read (it counts toward
+the two). If that `pull` or that `save` fails too, run the local save and go on. Say it once in
+Phase 6.
+
+**Exit 6** means FairMind answered but the copy on this computer could not be written: the printed
+`server` still stands, with `local_written: false`. Phase 6 says what FairMind answered and then
+that the copy on this computer could not be written.
+
+**A conflict** is exit 4, with `{project, server: "conflict", version}`: someone changed the project's
+saved choices after Phase 1 read them. Nothing was written, here or in FairMind, and the script never
+writes again by itself. Run Phase 1's `pull` again. If that read is not `ok` (or `pull` fails), ask
+nothing: run the local save and let Phase 6 say "Your choices could not be
+saved in FairMind and stay on this computer." Otherwise ask one `AskUserQuestion`:
+
+- Header `Selection`; question: "Someone on this project changed the saved choices while you were deciding. They now hold: <repositories by owner/name, tracker, window, number of documents>. Which should the project keep? This run sends what you approved either way."
+- `Keep the saved one (Recommended)` — "Leave FairMind's saved choices as they are now; nothing is replaced."
+- `Save mine instead` — "Replace them with what you approved on this run; what you add is recorded with the account of your key and the date."
+
+`Save mine instead` runs the same save command again, now against the fresh read; its answer may be
+a conflict again. Ask at most twice: on a third conflict run the local save and say "Your choices were
+not saved in FairMind because they kept changing; they stay on this computer only." and go on.
+`Keep the saved one` runs the local save, so that the copy on this computer records what this run
+approved and sent, and Phase 6 says "FairMind keeps the choices someone else saved; this run sent what
+you approved." Either sentence that says the choices are on this computer is said only when the local
+save exited 0; otherwise say "Your choices were saved nowhere." The run itself goes on either way.
+
+Any answer other than `Proceed` runs no `save`: nothing is written, in this checkout or in FairMind,
+and no goal is created. The only call made before the yes is the read of Phase 1, which carries the
+project id and nothing else.
 
 **One yes covers the plan. It comes before any document body or comment is collected and before
 any write to the brain; with no yes, nothing more is collected and nothing is sent.** What the
@@ -1438,7 +1505,25 @@ Name `--extra` only for the two summaries that exist (the reference pass and `me
 Show its `text` exactly as it comes, as What the person sees describes. When this run wrote
 something to the brain and a tour link resolved, that `text` already carries one more line next
 to the Review Queue one: "See what the brain learned: `<link>`" — nothing to add or explain, it
-is already in the text. Then stop: the person asks if they want more.
+is already in the text.
+
+Then, one line after the report, chosen by the `server` value `save` printed in Phase 3 (none when no
+`save` ran). The person never sees the value, a tool name or the name of a goal:
+
+- `saved`, with `is_active` false: "Your choices are saved for this project in FairMind, so every copy of the project starts from them next time. A daily import that keeps the brain up to date from them can be switched on from the project's Sentinel page in FairMind Studio."
+- `saved`, with `is_active` true: "Your choices are saved for this project in FairMind; the project's daily import uses them from its next run."
+- `older`: "Your FairMind server can't keep these choices yet, so they are saved on this computer only; other copies of the project won't see them. Nothing else in the run changes."
+- `refused`: "FairMind did not keep your choices: <the message>. They are saved on this computer only." Say the message as it came.
+- `unreachable` or `no_route`: "FairMind couldn't be reached to keep your choices, so they are saved on this computer only; the next run tries again."
+- `unknown`: "It is not known whether FairMind kept your choices: the answer did not arrive, or did not say whether they were kept. They are saved on this computer, and the next run will show what FairMind holds."
+- `skipped`: the line of its `reason` (`older`, `refused`, `unreachable`, `no_route`).
+- After a conflict: the sentence Phase 3 gives for the choice made, for a third conflict, and for a re-read that was not `ok`.
+- Exit 6: the line of `server` above (for `saved`: "Your choices are saved for this project in FairMind"), then "The copy on this computer could not be written." For any other `server`, where the line says "saved on this computer", say "not saved on this computer either" instead.
+- Exit 2 twice: "Your choices were saved on this computer only; FairMind could not keep them." or, when the local `save` failed too, "Your choices were saved nowhere."
+- `pull` failed twice: "Your choices are saved on this computer only; FairMind's saved choices could not be read this time."
+- `pull` printed `local_unreadable: true`: add "The copy of your choices on this computer could not be read, so it was left as it is."
+
+Then stop: the person asks if they want more.
 
 For details, read the report file. Per source: written, unchanged (this run's `unchanged` and `unchanged_earlier`, what earlier
 runs sent that has not changed), refused by the brain (`refused`, with the detail;
@@ -1514,9 +1599,13 @@ compaction instead, `next` on the same plan recovers the position.
 - `project_repos.py` and `repo_docs.py`: a repository that cannot be read is listed with its reason
   (`skipped`, `failed`, `truncated`) and the others go on; exit 127 means `gh` or (for an Azure
   DevOps repository) `az` or its `azure-devops` extension is missing, and the pull requests and
-  repository files are skipped. Say it in one plain sentence. `repo_docs.py` only lists GitHub's
-  `OWNER/NAME` repositories; an Azure DevOps `ok` row it is asked for lands in `failed` ("not an
-  OWNER/NAME repository") — its pull requests still come in, only its documentation files do not.
+  repository files are skipped. Say it in one plain sentence. `repo_docs.py` lists and reads both
+  hosts' repositories (`OWNER/NAME` through `gh`, `ORGANIZATION/PROJECT/REPOSITORY` through
+  `az rest`) with the same rows; a row whose `repo` is neither shape lands in `failed`, and an
+  Azure DevOps answer that is not for the repository asked is a `failed` entry too, never a
+  listing of another repository's files.
+  On Azure DevOps a symlink is skipped only where the answer flags it (`isSymLink`); the tree
+  carries no file mode, so one that is not flagged may be listed as a file.
 - `pr_collect.py`: a failure of one pull request (a usage error, a pull request that cannot become
   a card, a card file that cannot be written, a 403 on that pull request) is recorded in
   `not_collected` with the script's message and the run continues; a `gh` failure for one is retried
@@ -1551,13 +1640,15 @@ compaction instead, `next` on the same plan recovers the position.
   every pull request again.
 - `.fairmind/brain-seed/report-<run>.json` is the technical report of one run, kept next to the
   ledger because `<work>` can be deleted.
-- `.fairmind/brain-seed/selection.json` is the selection a person approved (repositories, tracker
-  roots, window, pages), written after `Proceed` and offered again at the next run. Deleting it
-  loses the offer, not what the brain holds.
+- `.fairmind/brain-seed/selection.json` is this checkout's copy of the choices it last saved
+  (repositories, tracker roots, window, pages), written after `Proceed`; FairMind keeps the
+  project's own copy, and the next run starts from FairMind's copy when it can read it and from this
+  one when it cannot. Deleting it loses this checkout's copy, not FairMind's and not what the brain
+  holds. `<work>/selection-read-<tag>.json` is the single-use read of FairMind's copy that `save` needs, and `<work>/selection-first-<tag>.json` the first read of the run; `<tag>` keeps them this run's own.
 - `.fairmind/brain-seed/clickup-mapping.json` holds, per project, what each ClickUp status name and
   task type was decided to mean and the numeric ids of the accounts that are integrations
   (ClickUp token path only). Deleting it makes the next run decide again.
 - `<base_path>/brain-seed/run/` holds the inventories, the raw ClickUp tasks (`clickup-tasks.raw.json`), the reading files (`read.md`, the only copy
   of a task's or pull request's text), the copies of repository files read for their summaries, the card skeletons, the staged cards and the lists `seed_send.py` hands back for words (`send-needs-<kind>.json`). It can be deleted
   after the run, and it never contains the ledger.
-- All six are local files that no call sends.
+- All six are local files; no call sends a file (the saved choices go to FairMind as Phase 3 says).

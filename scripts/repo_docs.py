@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
-"""List, pick and read the documents kept in a project's GitHub repositories.
+"""List, pick and read the documents kept in a project's GitHub or Azure DevOps
+repositories.
 
-    repo_docs.py list --repositories FILE --out FILE [--repo OWNER/NAME ...]
+    repo_docs.py list --repositories FILE --out FILE [--repo REPO ...]
                       [--under DIR ...] [--ext EXT ...]
     repo_docs.py pick --in FILE --index N [--index N ...] --out FILE
-    repo_docs.py read --repo OWNER/NAME --path PATH --commit SHA --out FILE
+    repo_docs.py read --repo REPO --path PATH --commit SHA --out FILE
+
+A repository is `OWNER/NAME` on GitHub (read with `gh api`) and
+`ORGANIZATION/PROJECT/REPOSITORY` on Azure DevOps (read with the person's own
+`az`, through `az rest` with explicit query parameters: `az devops invoke`
+cannot choose between two REST locations that share an area and resource name,
+so it is used only for the repository's own lookup, whose answer is checked
+for the repository asked). Both give the same rows, caps and exit codes.
 
 `list` takes the `repositories.json` of `project_repos.py` and, for every `ok`
-repository, asks GitHub for its default branch, the head commit of that branch
+repository, asks the host for its default branch, the head commit of that branch
 and the recursive tree at that commit. It keeps the files that sit under one of
 the `--under` folders (default `docs/ specs/ adr/ design/`; a folder matches at
 the repository root only, as a path prefix) and whose extension is in `--ext`
@@ -24,8 +32,17 @@ source_visibility, title}`. `repository`, `git_remote` and `source_visibility`
 come from the repositories row, `commit` is the head sha, `blob_sha` the tree
 entry's, `title` the file name without its extension.
 
-A truncated tree is still listed and its repository reported in `truncated`; a
-repository whose calls fail is reported in `failed` (gh's first stderr line)
+A truncated tree is still listed and its repository reported in `truncated`
+(on Azure DevOps, a tree of more than `AZURE_MAX_ENTRIES` entries is cut there);
+on Azure DevOps a symlink is skipped only where the answer flags the entry
+(`isSymLink`): the real server was not seen to flag one, since the listing carries
+no file mode, so a symlink there may be listed as a file;
+the branch lookup (`refs?filter=`) is a prefix filter read in one page, so a
+repository with a huge number of branches that share the default branch's name
+as a prefix is reported in `failed`, never listed wrongly;
+a repository whose calls fail is reported in `failed` (the CLI's first stderr
+line; an Azure DevOps answer that is not for the repository asked is a failure
+too)
 and the others are still listed (a reply without its `default_branch`, `sha`
 or `tree` is a failure; an empty tree lists zero files; symlinks are skipped).
 stdout is one JSON document:
@@ -42,7 +59,8 @@ one file's raw bytes, at the given commit, to `--out`. It is what the summariser
 reads; it is never sent to the brain.
 
 Exit codes: 0 ok; 2 usage; 3 unreadable input (or a file that cannot be read);
-5 the output cannot be written; 127 `gh` not on PATH. stdlib only.
+5 the output cannot be written; 127 `gh` not on PATH, or (an Azure DevOps
+repository) `az` or its `azure-devops` extension missing. stdlib only.
 """
 from __future__ import annotations
 
@@ -50,11 +68,14 @@ import argparse
 import json
 import os
 import posixpath
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 
+import pr_collect as pc
 from _fm_ignore import makedirs_ignored
 from _plugin_policy import _atomic_write_json
 
@@ -135,8 +156,19 @@ def _wanted(path, folders, extensions):
             and posixpath.splitext(path)[1].lower() in extensions)
 
 
+def _document_row(row, commit, branch, path, blob_sha):
+    return {
+        "git": True, "repo": row["repo"], "repository": row.get("repository"),
+        "git_remote": row.get("git_remote"), "path": path, "commit": commit,
+        "branch": branch, "blob_sha": blob_sha,
+        "source_visibility": row.get("source_visibility"),
+        "title": posixpath.splitext(posixpath.basename(path))[0]}
+
+
 def list_repository(row, folders, extensions):
     """(rows, truncated) of one `ok` repository; raises ApiFailed."""
+    if pc.is_azure(row["repo"]):
+        return list_azure_repository(row, folders, extensions)
     repo = row["repo"]
     branch = _api("repos/%s" % repo, "default_branch")["default_branch"]
     commit = _api("repos/%s/commits/%s" % (repo, urllib.parse.quote(branch, safe="/")),
@@ -151,14 +183,125 @@ def list_repository(row, folders, extensions):
                 or not isinstance(entry.get("sha"), str)
                 or not _wanted(path, folders, extensions)):
             continue
-        rows.append({
-            "git": True, "repo": repo, "repository": row.get("repository"),
-            "git_remote": row.get("git_remote"), "path": path, "commit": commit,
-            "branch": branch, "blob_sha": entry["sha"],
-            "source_visibility": row.get("source_visibility"),
-            "title": posixpath.splitext(posixpath.basename(path))[0]})
+        rows.append(_document_row(row, commit, branch, path, entry["sha"]))
     rows.sort(key=lambda r: r["path"])
     return rows, bool(tree.get("truncated"))
+
+
+# --------------------------------------------------------------------------- #
+# Azure DevOps. `az rest` with the URL and its query parameters written out: the
+# `git` area's `items` resource has a Get and a List location that `az devops
+# invoke` cannot tell apart (it picks one and drops the route parameters that
+# one does not use). The repository is looked up once, through the lookup
+# `pr_collect.azure_repository` already checks, and every later call names its
+# GUID.
+# --------------------------------------------------------------------------- #
+
+AZURE_RESOURCE = "499b84ac-1321-427f-aa17-267ca6975798"  # Azure DevOps' own app id
+# GitHub's recursive tree stops at 100,000 entries; this is the same bound.
+AZURE_MAX_ENTRIES = 100000
+_AZURE_BAD_CHARS = frozenset("?#%\\")
+_GUID = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
+
+
+def _is_sha(value):
+    return isinstance(value, str) and len(value) in (40, 64) and set(value) <= _HEX
+
+
+def _is_azure_repo(repo):
+    """ORGANIZATION/PROJECT/REPOSITORY with parts that name one thing each:
+    none empty, padded, `.`/`..`, or holding a character that would end or
+    rewrite a URL (a space is fine: it is quoted)."""
+    parts = repo.split("/")
+    return len(parts) == 3 and all(
+        part and part == part.strip() and part not in (".", "..")
+        and not set(part) & _AZURE_BAD_CHARS
+        and all(32 <= ord(c) != 127 for c in part) for part in parts)
+
+
+def _az_first_line(err):
+    lines = [l.strip() for l in str(err).splitlines() if l.strip()]
+    return lines[0] if lines else "az failed"
+
+
+def _az_get(url, output_file=None):
+    """One read-only `az rest` GET; its stdout. AzMissing and AzError pass."""
+    argv = ["rest", "--resource", AZURE_RESOURCE, "--method", "get", "--url", url]
+    if output_file:
+        argv += ["--output-file", output_file]
+    return pc.run_az(argv)
+
+
+def _azure_base(repo):
+    """(repository base URL, GUID) of an Azure DevOps repository, the GUID
+    taken from the one lookup and from nothing else. Raises pc.AzError."""
+    org_url, org, project, name = pc._azure_parts(repo)
+    found = pc.azure_repository(org_url, project, name)
+    guid = found.get("id")
+    if not (isinstance(guid, str) and _GUID.match(guid)):
+        raise pc.AzError("Azure DevOps's answer for %s has no repository id" % repo)
+    return found, guid, "https://dev.azure.com/%s/%s/_apis/git/repositories/%s" % (
+        urllib.parse.quote(org, safe=""), urllib.parse.quote(project, safe=""), guid)
+
+
+def _azure_list(url, guid, what):
+    """The `value` list of one answer, every entry of which says (by its own
+    URL) that it belongs to repository `guid`; anything else is refused."""
+    try:
+        body = json.loads(_az_get(url) or "null")
+    except ValueError:
+        body = None
+    value = body.get("value") if isinstance(body, dict) else None
+    if not isinstance(value, list):
+        raise ApiFailed("Azure DevOps's answer for the %s has no value list" % what)
+    mark = ("/repositories/%s/" % guid).lower()
+    for entry in value[:AZURE_MAX_ENTRIES]:
+        link = entry.get("url") if isinstance(entry, dict) else None
+        if not isinstance(link, str) or mark not in link.lower():
+            raise ApiFailed("Azure DevOps's answer for the %s is not for the "
+                            "repository asked (another repository, or no url)" % what)
+    return value
+
+
+def list_azure_repository(row, folders, extensions):
+    """(rows, truncated) of one `ok` Azure DevOps repository; raises ApiFailed."""
+    repo = row["repo"]
+    try:
+        found, guid, base = _azure_base(repo)
+        ref = found.get("defaultBranch")
+        if not (isinstance(ref, str) and ref.startswith("refs/heads/")
+                and len(ref) > len("refs/heads/")):
+            raise ApiFailed("Azure DevOps's answer for %s has no default_branch" % repo)
+        branch = ref[len("refs/heads/"):]
+        # `filter` matches a prefix: only the entry named exactly is the head.
+        refs = _azure_list("%s/refs?filter=%s&api-version=%s" % (
+            base, urllib.parse.quote(ref[len("refs/"):], safe=""),
+            pc.AZURE_API_VERSION), guid, "branch %s" % branch)
+        heads = [e.get("objectId") for e in refs if e.get("name") == ref]
+        commit = heads[0] if len(heads) == 1 else None
+        if not _is_sha(commit):
+            raise ApiFailed("Azure DevOps's answer for %s has no head sha for "
+                            "branch %s" % (repo, branch))
+        entries = _azure_list(
+            "%s/items?scopePath=%%2F&recursionLevel=Full&versionDescriptor.version=%s"
+            "&versionDescriptor.versionType=commit&$format=json&api-version=%s" % (
+                base, commit, pc.AZURE_API_VERSION), guid, "tree of %s" % repo)
+    except pc.AzMissing:
+        raise
+    except pc.AzError as err:
+        raise ApiFailed(_az_first_line(err))
+    rows = []
+    for entry in entries[:AZURE_MAX_ENTRIES]:
+        path, blob = entry.get("path"), entry.get("objectId")
+        if (entry.get("gitObjectType") != "blob" or entry.get("isSymLink")
+                or entry.get("isSymbolicLink")
+                or not isinstance(path, str) or not path.startswith("/")
+                or not _is_sha(blob)):
+            continue
+        if _wanted(path[1:], folders, extensions):
+            rows.append(_document_row(row, commit, branch, path[1:], blob))
+    rows.sort(key=lambda r: r["path"])
+    return rows, len(entries) > AZURE_MAX_ENTRIES
 
 
 def _read_json(path, what):
@@ -199,8 +342,10 @@ def list_documents(args):
         repo = row["repo"]
         if wanted and repo.lower() not in wanted:
             continue
-        if not _is_repo_slug(repo):
-            failed.append({"repo": repo, "detail": "not an OWNER/NAME repository"})
+        azure = pc.is_azure(repo)
+        if not (_is_azure_repo(repo) if azure else _is_repo_slug(repo)):
+            failed.append({"repo": repo, "detail": "not an %s repository" % (
+                "ORGANIZATION/PROJECT/REPOSITORY" if azure else "OWNER/NAME")})
             continue
         try:
             rows, cut = list_repository(row, folders, extensions)
@@ -247,13 +392,42 @@ def _is_repo_slug(repo):
 
 def _checked_location(args):
     """Refuse an argument that would reach a different URL than it names."""
-    if not _is_repo_slug(args.repo):
-        raise Usage("--repo must be OWNER/NAME")
+    if not (_is_azure_repo(args.repo) if pc.is_azure(args.repo)
+            else _is_repo_slug(args.repo)):
+        raise Usage("--repo must be OWNER/NAME or ORGANIZATION/PROJECT/REPOSITORY")
     if len(args.commit) not in (40, 64) or not set(args.commit) <= _HEX:
         raise Usage("--commit must be 40 or 64 lowercase hex characters")
     if args.path.startswith("/") or any(
             part in ("", ".", "..") for part in args.path.split("/")):
         raise Usage("--path must be a relative path with no empty, . or .. segment")
+
+
+def _read_azure(args):
+    """One file's raw bytes at `args.commit`. `az` writes them to a file of its
+    own, so nothing re-encodes them on the way."""
+    try:
+        folder = tempfile.mkdtemp(prefix=".fm-repo-docs-")
+    except OSError as err:
+        raise Unreadable("cannot make a temporary folder to read into: %s"
+                         % (err.strerror or err.__class__.__name__))
+    try:
+        _, _, base = _azure_base(args.repo)
+        target = os.path.join(folder, "body")
+        _az_get("%s/items?path=%s&versionDescriptor.version=%s"
+                "&versionDescriptor.versionType=commit&$format=octetstream"
+                "&api-version=%s" % (
+                    base, urllib.parse.quote("/" + args.path, safe=""), args.commit,
+                    pc.AZURE_API_VERSION), output_file=target)
+        with open(target, "rb") as handle:
+            return handle.read()
+    except pc.AzMissing:
+        raise
+    except pc.AzError as err:
+        raise Unreadable(_az_first_line(err))
+    except OSError:
+        raise Unreadable("az wrote no file for %s" % args.path)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def read(args):
@@ -266,11 +440,14 @@ def read(args):
         raise WriteError("cannot write %s: %s"
                          % (args.out, err.strerror or err.__class__.__name__))
     path = urllib.parse.quote(args.path, safe="/")
-    code, out, err = run_gh([
-        "api", "repos/%s/contents/%s?ref=%s" % (args.repo, path, args.commit),
-        "-H", "Accept: application/vnd.github.raw"])
-    if code != 0:
-        raise Unreadable(_first_line(err, b"", code))
+    if pc.is_azure(args.repo):
+        out = _read_azure(args)
+    else:
+        code, out, err = run_gh([
+            "api", "repos/%s/contents/%s?ref=%s" % (args.repo, path, args.commit),
+            "-H", "Accept: application/vnd.github.raw"])
+        if code != 0:
+            raise Unreadable(_first_line(err, b"", code))
     try:
         makedirs_ignored(os.path.dirname(args.out) or ".")
         with open(args.out, "wb") as handle:
@@ -310,7 +487,7 @@ def main(argv=None):
     handler = {"list": list_documents, "pick": pick, "read": read}[args.command]
     try:
         document = handler(args)
-    except GhMissing as err:
+    except (GhMissing, pc.AzMissing) as err:
         print("repo_docs: %s" % err, file=sys.stderr)
         return EXIT_NO_GH
     except Usage as err:
